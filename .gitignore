@@ -229,6 +229,8 @@ group_vars/**/vault.yml.dec
 .vault_pass
 # HashiCorp Vault unseal keys + root token (encrypted, but never in git; back it up)
 playbooks/vars/hashivault-init.yml
+# Ansible's AppRole login for HashiCorp Vault (encrypted; kept local by decision)
+playbooks/vars/hashivault-approle.yml
 
 # Local-only docs
 CLAUDE.md
