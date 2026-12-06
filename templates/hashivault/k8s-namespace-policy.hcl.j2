@@ -1,0 +1,9 @@
+# k8s-{{ hv_ns }}: pods in Kubernetes namespace {{ hv_ns }} (kubernetes auth role
+# {{ hv_ns }}) read secrets under secret/k8s/{{ hv_ns }}/.
+path "secret/data/k8s/{{ hv_ns }}/*" {
+  capabilities = ["read"]
+}
+
+path "secret/metadata/k8s/{{ hv_ns }}/*" {
+  capabilities = ["read", "list"]
+}

@@ -1,5 +1,5 @@
 ---
-# HashiCorp Vault server on vault01 (HASHIVAULT.md): install, TLS, config, firewall.
+# HashiCorp Vault server on vault01 (vault-howto.md): install, TLS, config, firewall.
 #   ansible-playbook playbooks/hashivault.yml
 # Idempotent; re-run to apply changes. Leaves Vault running but NOT initialized on first
 # run (initialize + auto-unseal is a separate step). "hv_" = HashiCorp Vault, to keep it

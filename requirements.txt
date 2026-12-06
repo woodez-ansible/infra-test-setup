@@ -1,3 +1,4 @@
 ansible-core==2.21.4
 certifi==2026.7.22
 pywinrm==0.5.0
+hvac==2.4.0
