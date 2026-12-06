@@ -1,0 +1,553 @@
+---
+# Configure HashiCorp Vault on vault01 (HASHIVAULT.md): KV v2 at secret/, a file audit
+# log, policies, and logins for you (userpass), Ansible (AppRole) and Kubernetes pods
+# (kubernetes auth). Idempotent: re-run after any change.
+#   ansible-playbook playbooks/hashivault-config.yml
+#   ansible-playbook playbooks/hashivault-config.yml -e hv_revoke_root_token=true   # once
+#
+# Needs:
+#   playbooks/vars/hashivault-users.yml  you create it: vault_hv_admin_password (12+ chars)
+#   playbooks/vars/hashivault-init.yml   from hashivault-init.yml (root token, until revoked)
+#   ~/.kube/homelab.conf                 admin kubeconfig (kubernetes auth setup + test)
+# Writes once: playbooks/vars/hashivault-approle.yml (Ansible's AppRole login, encrypted).
+#
+# Admin token for the run: the root token while it's valid, afterwards a userpass login
+# as hv_admin_user. It goes into /root/.vault-token on vault01 (the vault CLI's token
+# file), never on a command line or in the environment, and is deleted at the end.
+# Secrets sent to Vault (passwords, the reviewer JWT) go on stdin, in no_log tasks.
+
+# ======================================================================================
+- name: Configure HashiCorp Vault
+  hosts: vault_servers
+  become: true
+  gather_facts: false
+
+  vars: &hv_vars
+    hv_port: 8200
+    hv_addr: "https://{{ hostvars[groups['vault_servers'][0]].ansible_host }}:{{ hv_port }}"
+    hv_ca_local: "{{ playbook_dir }}/../files/hashivault/ca.crt"
+    hv_files: "{{ playbook_dir }}/../files/hashivault"
+    hv_cli_env:
+      VAULT_ADDR: "https://127.0.0.1:{{ hv_port }}"
+      VAULT_CACERT: /usr/local/share/ca-certificates/vault01-ca.crt
+    hv_token_file: /root/.vault-token
+    hv_init_file: "{{ playbook_dir }}/vars/hashivault-init.yml"
+    hv_users_file: "{{ playbook_dir }}/vars/hashivault-users.yml"
+    hv_approle_file: "{{ playbook_dir }}/vars/hashivault-approle.yml"
+    hv_admin_user: kwood                # lowercase: Vault 2.x matches policy paths lowercase
+    hv_lan_cidr: 192.168.2.0/24         # AppRole logins and its tokens only from the LAN
+    hv_audit_log: /var/log/vault/audit.log
+    hv_k8s_host: "https://{{ hostvars['master'].ansible_host }}:6443"
+    hv_kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/homelab.conf"
+    hv_k8s_namespaces: [k8s-deploy-demo]    # role + policy k8s-<ns> each: secret/k8s/<ns>/*
+    hv_example_secrets:
+      - {path: secret/ansible/example, message: "hello from Vault (secret/ansible/example)"}
+      - {path: secret/k8s/k8s-deploy-demo/example, message: "hello from Vault (secret/k8s/k8s-deploy-demo/example)"}
+    hv_revoke_root_token: false
+
+  pre_tasks:
+    - name: Load the admin password and the root token
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop: ["{{ hv_users_file }}", "{{ hv_init_file }}"]
+      no_log: true
+
+    - name: Require the admin password
+      ansible.builtin.assert:
+        that: vault_hv_admin_password | default('') | length >= 12
+        fail_msg: >-
+          Set vault_hv_admin_password (12+ characters) in playbooks/vars/hashivault-users.yml:
+          ansible-vault create playbooks/vars/hashivault-users.yml
+        quiet: true
+      no_log: true
+
+  tasks:
+    # ---------- Audit log location + rotation (before enabling the device) ----------
+    - name: Create the audit log directory
+      ansible.builtin.file:
+        path: "{{ hv_audit_log | dirname }}"
+        state: directory
+        owner: vault
+        group: vault
+        mode: "0750"
+
+    # SIGHUP makes Vault reopen its audit file (a reload doesn't seal it)
+    - name: Rotate the audit log daily, keep 14 days
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/vault-audit
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/hashivault-config.yml)
+          {{ hv_audit_log }} {
+            daily
+            rotate 14
+            compress
+            delaycompress
+            missingok
+            notifempty
+            create 0600 vault vault
+            postrotate
+              systemctl reload vault >/dev/null 2>&1 || true
+            endscript
+          }
+
+    - name: Configure Vault with an admin token
+      block:
+        # ---------- Admin token ----------
+        - name: Try the root token
+          ansible.builtin.copy:
+            dest: "{{ hv_token_file }}"
+            content: "{{ hv_init.root_token }}"
+            owner: root
+            group: root
+            mode: "0600"
+          changed_when: false
+          no_log: true
+
+        - name: Check the root token
+          ansible.builtin.command: vault token lookup -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_root_lookup
+          changed_when: false
+          failed_when: false
+          no_log: true
+
+        - name: Note which token is in use
+          ansible.builtin.set_fact:
+            hv_using_root: "{{ hv_root_lookup.rc == 0 }}"
+
+        - name: Root token revoked, so log in as {{ hv_admin_user }} (userpass)
+          when: not hv_using_root
+          block:
+            - name: Log in as {{ hv_admin_user }}
+              ansible.builtin.command:
+                argv: [curl, -sS, --fail, --cacert, "{{ hv_cli_env.VAULT_CACERT }}", -X, POST, --data, "@-",
+                       "{{ hv_cli_env.VAULT_ADDR }}/v1/auth/userpass/login/{{ hv_admin_user }}"]
+                stdin: "{{ {'password': vault_hv_admin_password} | to_json }}"
+              register: hv_admin_session
+              changed_when: false
+              no_log: true
+
+            - name: Use the {{ hv_admin_user }} token
+              ansible.builtin.copy:
+                dest: "{{ hv_token_file }}"
+                content: "{{ (hv_admin_session.stdout | from_json).auth.client_token }}"
+                owner: root
+                group: root
+                mode: "0600"
+              changed_when: false
+              no_log: true
+
+        # ---------- KV v2 secrets engine + audit device ----------
+        - name: Read the secrets engines
+          ansible.builtin.command: vault secrets list -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_secrets
+          changed_when: false
+
+        - name: Enable KV version 2 at secret/
+          ansible.builtin.command: vault secrets enable -path=secret -version=2 kv
+          environment: "{{ hv_cli_env }}"
+          when: "'secret/' not in (hv_secrets.stdout | from_json)"
+
+        - name: Check secret/ is KV version 2
+          ansible.builtin.assert:
+            that:
+              - (hv_secrets.stdout | from_json)['secret/'].type == 'kv'
+              - (hv_secrets.stdout | from_json)['secret/'].options.version == '2'
+            quiet: true
+          when: "'secret/' in (hv_secrets.stdout | from_json)"
+
+        # With no devices it prints a message instead of JSON
+        - name: Read the audit devices
+          ansible.builtin.command: vault audit list -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_audit_now
+          changed_when: false
+          failed_when: hv_audit_now.rc not in [0, 2]
+
+        - name: Enable the file audit device ({{ hv_audit_log }})
+          ansible.builtin.command:
+            argv: [vault, audit, enable, file, "file_path={{ hv_audit_log }}"]
+          environment: "{{ hv_cli_env }}"
+          when: not (hv_audit_now.stdout is match('\s*\{') and 'file/' in (hv_audit_now.stdout | from_json))
+
+        # ---------- Policies ----------
+        - name: Build the namespace policies
+          ansible.builtin.set_fact:
+            hv_k8s_policies: >-
+              {{ hv_k8s_policies | default([]) + [{'name': 'k8s-' ~ item,
+                 'rules': lookup('template', playbook_dir ~ '/../templates/hashivault/k8s-namespace-policy.hcl.j2',
+                                 template_vars={'hv_ns': item})}] }}
+          loop: "{{ hv_k8s_namespaces }}"
+
+        - name: Build the policy list
+          ansible.builtin.set_fact:
+            hv_policies: >-
+              {{ [{'name': 'admin', 'rules': lookup('file', hv_files ~ '/policies/admin.hcl')},
+                  {'name': 'ansible-read', 'rules': lookup('file', hv_files ~ '/policies/ansible-read.hcl')}]
+                 + hv_k8s_policies }}
+
+        - name: Read the current policies
+          ansible.builtin.command: vault policy read {{ item.name }}
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_policies }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: hv_policy_now
+          changed_when: false
+          failed_when: hv_policy_now.rc not in [0, 2]
+
+        - name: Write policies that are missing or different
+          ansible.builtin.command:
+            argv: [vault, policy, write, "{{ item.item.name }}", "-"]
+            stdin: "{{ item.item.rules }}"
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_policy_now.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+          when: item.rc != 0 or (item.stdout | trim) != (item.item.rules | trim)
+
+        # ---------- Auth methods ----------
+        - name: Read the auth methods
+          ansible.builtin.command: vault auth list -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_auths
+          changed_when: false
+
+        - name: Enable userpass, approle and kubernetes
+          ansible.builtin.command: vault auth enable {{ item }}
+          environment: "{{ hv_cli_env }}"
+          loop: [userpass, approle, kubernetes]
+          when: (item ~ '/') not in (hv_auths.stdout | from_json)
+
+        # ---------- You: userpass, admin policy ----------
+        - name: Check {{ hv_admin_user }} can log in with the password from the vault file
+          ansible.builtin.command:
+            argv: [curl, -sS, --fail, -o, /dev/null, --cacert, "{{ hv_cli_env.VAULT_CACERT }}", -X, POST, --data, "@-",
+                   "{{ hv_cli_env.VAULT_ADDR }}/v1/auth/userpass/login/{{ hv_admin_user }}"]
+            stdin: "{{ {'password': vault_hv_admin_password} | to_json }}"
+          register: hv_admin_login
+          changed_when: false
+          failed_when: false
+          no_log: true
+
+        - name: Read the {{ hv_admin_user }} user
+          ansible.builtin.command: vault read -format=json auth/userpass/users/{{ hv_admin_user }}
+          environment: "{{ hv_cli_env }}"
+          register: hv_admin_user_now
+          changed_when: false
+          failed_when: hv_admin_user_now.rc not in [0, 2]
+
+        - name: Create or update {{ hv_admin_user }} (policy admin; password from the vault file)
+          ansible.builtin.command:
+            argv: [vault, write, "auth/userpass/users/{{ hv_admin_user }}", "password=-",
+                   token_policies=admin, token_ttl=8h, token_max_ttl=24h]
+            stdin: "{{ vault_hv_admin_password }}"
+            stdin_add_newline: false
+          environment: "{{ hv_cli_env }}"
+          when: >-
+            hv_admin_login.rc != 0 or hv_admin_user_now.rc != 0
+            or (hv_admin_user_now.stdout | from_json).data.token_policies != ['admin']
+          no_log: true
+
+        # ---------- Ansible: AppRole 'ansible', policy ansible-read ----------
+        - name: Read the AppRole 'ansible'
+          ansible.builtin.command: vault read -format=json auth/approle/role/ansible
+          environment: "{{ hv_cli_env }}"
+          register: hv_approle_now
+          changed_when: false
+          failed_when: hv_approle_now.rc not in [0, 2]
+
+        - name: Create or update the AppRole 'ansible' (1 h tokens, LAN only)
+          ansible.builtin.command:
+            argv: [vault, write, auth/approle/role/ansible, token_policies=ansible-read,
+                   token_ttl=1h, token_max_ttl=4h, secret_id_ttl=0,
+                   "secret_id_bound_cidrs={{ hv_lan_cidr }}", "token_bound_cidrs={{ hv_lan_cidr }}"]
+          environment: "{{ hv_cli_env }}"
+          vars:
+            d: "{{ (hv_approle_now.stdout | from_json).data if hv_approle_now.rc == 0 else {} }}"
+          when: >-
+            d.token_policies | default([]) != ['ansible-read']
+            or d.token_ttl | default(0) != 3600 or d.token_max_ttl | default(0) != 14400
+            or d.secret_id_ttl | default(-1) != 0
+            or d.secret_id_bound_cidrs | default([]) != [hv_lan_cidr]
+            or d.token_bound_cidrs | default([]) != [hv_lan_cidr]
+
+        - name: Look for saved AppRole credentials on this machine
+          ansible.builtin.stat:
+            path: "{{ hv_approle_file }}"
+          delegate_to: localhost
+          become: false
+          register: hv_approle_stat
+
+        - name: Create and save AppRole credentials (first run only)
+          when: not hv_approle_stat.stat.exists
+          block:
+            - name: Read the role ID
+              ansible.builtin.command: vault read -format=json auth/approle/role/ansible/role-id
+              environment: "{{ hv_cli_env }}"
+              register: hv_role_id
+              changed_when: false
+
+            - name: Generate a secret ID
+              ansible.builtin.command: vault write -format=json -f auth/approle/role/ansible/secret-id
+              environment: "{{ hv_cli_env }}"
+              register: hv_secret_id
+              no_log: true
+
+            - name: Save them encrypted on this machine ({{ hv_approle_file | basename }})
+              ansible.builtin.command:
+                argv: ["{{ ansible_playbook_python | dirname }}/ansible-vault", encrypt, --output, "{{ hv_approle_file }}", "-"]
+                stdin: >-
+                  {{ {'vault_hv_approle_role_id': (hv_role_id.stdout | from_json).data.role_id,
+                      'vault_hv_approle_secret_id': (hv_secret_id.stdout | from_json).data.secret_id} | to_nice_yaml }}
+                chdir: "{{ playbook_dir | dirname }}"
+              delegate_to: localhost
+              become: false
+              no_log: true
+
+        # ---------- Kubernetes: token reviewer + one role per namespace ----------
+        - name: Create the vault-auth service account in Kubernetes (token reviewer)
+          ansible.builtin.command:
+            argv: [kubectl, --kubeconfig, "{{ hv_kubeconfig }}", apply, -f, "{{ hv_files }}/k8s-vault-auth.yml"]
+          delegate_to: localhost
+          become: false
+          register: hv_k8s_apply
+          changed_when: hv_k8s_apply.stdout_lines | reject('search', ' unchanged$') | list | length > 0
+
+        - name: Read the reviewer token and cluster CA
+          ansible.builtin.command:
+            argv: [kubectl, --kubeconfig, "{{ hv_kubeconfig }}", -n, kube-system, get, secret, vault-auth-token, -o, json]
+          delegate_to: localhost
+          become: false
+          register: hv_k8s_secret
+          changed_when: false
+          until: (hv_k8s_secret.stdout | from_json).data.token is defined
+          retries: 10
+          delay: 2
+          no_log: true
+
+        - name: Read the current kubernetes auth config
+          ansible.builtin.command: vault read -format=json auth/kubernetes/config
+          environment: "{{ hv_cli_env }}"
+          register: hv_k8s_config_now
+          changed_when: false
+          failed_when: hv_k8s_config_now.rc not in [0, 2]
+
+        - name: Configure kubernetes auth ({{ hv_k8s_host }})
+          ansible.builtin.command:
+            argv: [vault, write, auth/kubernetes/config, "kubernetes_host={{ hv_k8s_host }}",
+                   "kubernetes_ca_cert={{ hv_k8s_ca }}", "token_reviewer_jwt=-"]
+            stdin: "{{ (hv_k8s_secret.stdout | from_json).data.token | b64decode }}"
+            stdin_add_newline: false
+          environment: "{{ hv_cli_env }}"
+          vars:
+            hv_k8s_ca: "{{ (hv_k8s_secret.stdout | from_json).data['ca.crt'] | b64decode }}"
+            d: "{{ (hv_k8s_config_now.stdout | from_json).data if hv_k8s_config_now.rc == 0 else {} }}"
+          when: >-
+            hv_k8s_apply is changed
+            or d.kubernetes_host | default('') != hv_k8s_host
+            or d.kubernetes_ca_cert | default('') | trim != hv_k8s_ca | trim
+            or not d.token_reviewer_jwt_set | default(false)
+          no_log: true
+
+        - name: Read the namespace roles
+          ansible.builtin.command: vault read -format=json auth/kubernetes/role/{{ item }}
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_k8s_namespaces }}"
+          register: hv_k8s_roles_now
+          changed_when: false
+          failed_when: hv_k8s_roles_now.rc not in [0, 2]
+
+        - name: Create or update the namespace roles (any service account in the namespace)
+          ansible.builtin.command:
+            argv: [vault, write, "auth/kubernetes/role/{{ item.item }}",
+                   "bound_service_account_names=*", "bound_service_account_namespaces={{ item.item }}",
+                   "token_policies=k8s-{{ item.item }}", token_ttl=1h]
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_k8s_roles_now.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          vars:
+            d: "{{ (item.stdout | from_json).data if item.rc == 0 else {} }}"
+          when: >-
+            d.bound_service_account_names | default([]) != ['*']
+            or d.bound_service_account_namespaces | default([]) != [item.item]
+            or d.token_policies | default([]) != ['k8s-' ~ item.item]
+            or d.token_ttl | default(0) != 3600
+
+        # ---------- Example secrets (used by the checks and playbooks/hashivault-example.yml) ----------
+        - name: Look for the example secrets
+          ansible.builtin.command: vault kv get -format=json {{ item.path }}
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_example_secrets }}"
+          loop_control:
+            label: "{{ item.path }}"
+          register: hv_examples_now
+          changed_when: false
+          failed_when: hv_examples_now.rc not in [0, 2]
+
+        - name: Write the example secrets that are missing
+          ansible.builtin.command:
+            argv: [vault, kv, put, "{{ item.item.path }}", "message={{ item.item.message }}"]
+          environment: "{{ hv_cli_env }}"
+          loop: "{{ hv_examples_now.results }}"
+          loop_control:
+            label: "{{ item.item.path }}"
+          when: item.rc == 2
+
+      always:
+        - name: Remove the admin token from vault01
+          ansible.builtin.file:
+            path: "{{ hv_token_file }}"
+            state: absent
+          changed_when: false
+
+# ======================================================================================
+# Each login works and gets exactly what its policy allows, checked from this machine
+# over the LAN with TLS verified against files/hashivault/ca.crt.
+- name: Check the logins
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true            # a failed check stops the run: no root revoke after it
+  vars: *hv_vars
+
+  tasks:
+    - name: Load the admin password and AppRole credentials
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop: ["{{ hv_users_file }}", "{{ hv_approle_file }}"]
+      no_log: true
+
+    # ---------- userpass ----------
+    - name: "userpass: log in as {{ hv_admin_user }}"
+      ansible.builtin.uri:
+        url: "{{ hv_addr }}/v1/auth/userpass/login/{{ hv_admin_user }}"
+        method: POST
+        body_format: json
+        body: {password: "{{ vault_hv_admin_password }}"}
+        ca_path: "{{ hv_ca_local }}"
+      register: hv_t_user
+      no_log: true
+
+    # ---------- AppRole ----------
+    - name: "approle: log in as 'ansible'"
+      ansible.builtin.uri:
+        url: "{{ hv_addr }}/v1/auth/approle/login"
+        method: POST
+        body_format: json
+        body: {role_id: "{{ vault_hv_approle_role_id }}", secret_id: "{{ vault_hv_approle_secret_id }}"}
+        ca_path: "{{ hv_ca_local }}"
+      register: hv_t_approle
+      no_log: true
+
+    # ---------- Kubernetes ----------
+    - name: "kubernetes: get a 10-minute token for {{ hv_k8s_namespaces[0] }}/default"
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig, "{{ hv_kubeconfig }}", -n, "{{ hv_k8s_namespaces[0] }}",
+               create, token, default, --duration=10m]
+      register: hv_t_sa
+      changed_when: false
+      no_log: true
+
+    - name: "kubernetes: log in with it (role {{ hv_k8s_namespaces[0] }})"
+      ansible.builtin.uri:
+        url: "{{ hv_addr }}/v1/auth/kubernetes/login"
+        method: POST
+        body_format: json
+        body: {role: "{{ hv_k8s_namespaces[0] }}", jwt: "{{ hv_t_sa.stdout | trim }}"}
+        ca_path: "{{ hv_ca_local }}"
+      register: hv_t_k8s
+      no_log: true
+
+    # ---------- What each token may read ----------
+    # [login, path, expected HTTP status]: 200 allowed, 403 denied
+    - name: Read the example secrets with each token
+      ansible.builtin.uri:
+        url: "{{ hv_addr }}/v1/secret/data/{{ item.1 }}"
+        headers:
+          X-Vault-Token: "{{ hv_tokens[item.0].json.auth.client_token }}"
+        ca_path: "{{ hv_ca_local }}"
+        status_code: "{{ item.2 }}"
+      vars:
+        hv_tokens: {userpass: "{{ hv_t_user }}", approle: "{{ hv_t_approle }}", kubernetes: "{{ hv_t_k8s }}"}
+      loop:
+        - [userpass, ansible/example, 200]
+        - [userpass, "k8s/{{ hv_k8s_namespaces[0] }}/example", 200]
+        - [approle, ansible/example, 200]
+        - [approle, "k8s/{{ hv_k8s_namespaces[0] }}/example", 403]
+        - [kubernetes, "k8s/{{ hv_k8s_namespaces[0] }}/example", 200]
+        - [kubernetes, ansible/example, 403]
+      loop_control:
+        label: "{{ item.0 }} -> secret/{{ item.1 }}: expect {{ item.2 }}"
+      register: hv_reads
+      no_log: true
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "userpass {{ hv_admin_user }}: policies {{ hv_t_user.json.auth.token_policies }}"
+          - "approle ansible: policies {{ hv_t_approle.json.auth.token_policies }}"
+          - "kubernetes {{ hv_k8s_namespaces[0] }}: policies {{ hv_t_k8s.json.auth.token_policies }}"
+          - "reads as expected: {{ hv_reads.results | map(attribute='item') | map('join', ' ') | list }}"
+          - "root token: {{ 'will be revoked now' if hv_revoke_root_token | bool else 'still valid (revoke: -e hv_revoke_root_token=true)' }}"
+
+# ======================================================================================
+# Only with -e hv_revoke_root_token=true, and only after the checks above passed (the
+# admin login works). A new root token can be made later from 3 unseal keys:
+# vault operator generate-root (HASHIVAULT.md).
+- name: Revoke the root token
+  hosts: vault_servers
+  become: true
+  gather_facts: false
+  vars: *hv_vars
+
+  tasks:
+    - name: Revoke the root token
+      when: hv_revoke_root_token | bool
+      block:
+        - name: Load the root token
+          ansible.builtin.include_vars:
+            file: "{{ hv_init_file }}"
+          no_log: true
+
+        - name: Put the root token in the token file
+          ansible.builtin.copy:
+            dest: "{{ hv_token_file }}"
+            content: "{{ hv_init.root_token }}"
+            owner: root
+            group: root
+            mode: "0600"
+          changed_when: false
+          no_log: true
+
+        - name: Check it is still valid
+          ansible.builtin.command: vault token lookup -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_root_lookup
+          changed_when: false
+          failed_when: false
+          no_log: true
+
+        - name: vault token revoke -self (root)
+          ansible.builtin.command: vault token revoke -self
+          environment: "{{ hv_cli_env }}"
+          when: hv_root_lookup.rc == 0
+
+        - name: Check the root token no longer works
+          ansible.builtin.command: vault token lookup
+          environment: "{{ hv_cli_env }}"
+          register: hv_root_gone
+          changed_when: false
+          failed_when: hv_root_gone.rc == 0
+          no_log: true
+
+      always:
+        - name: Remove the token file
+          ansible.builtin.file:
+            path: "{{ hv_token_file }}"
+            state: absent
+          changed_when: false

@@ -1,0 +1,29 @@
+---
+# Example: read a secret from HashiCorp Vault in a playbook, logging in with the
+# 'ansible' AppRole (HASHIVAULT.md). Copy the lookup into any playbook; it can read
+# secret/ansible/* (policy ansible-read).
+#   ansible-playbook playbooks/hashivault-example.yml
+# Needs community.hashi_vault (requirements.yml) and hvac (requirements.txt), and
+# playbooks/vars/hashivault-approle.yml (written by playbooks/hashivault-config.yml).
+- name: Read a secret from HashiCorp Vault
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars_files:
+    - vars/hashivault-approle.yml     # vault_hv_approle_role_id / _secret_id
+
+  vars:
+    hv_url: "https://{{ hostvars[groups['vault_servers'][0]].ansible_host }}:8200"
+    hv_ca: "{{ playbook_dir }}/../files/hashivault/ca.crt"
+    # Evaluated when used; each use logs in again (tokens last 1 h)
+    example: >-
+      {{ lookup('community.hashi_vault.vault_kv2_get', 'ansible/example',
+                engine_mount_point='secret', url=hv_url, ca_cert=hv_ca,
+                auth_method='approle', role_id=vault_hv_approle_role_id,
+                secret_id=vault_hv_approle_secret_id) }}
+
+  tasks:
+    - name: Show the example secret (not a real secret)
+      ansible.builtin.debug:
+        msg: "secret/ansible/example: message = {{ example.secret.message }} (version {{ example.metadata.version }})"
