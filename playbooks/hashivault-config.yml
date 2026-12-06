@@ -1,5 +1,5 @@
 ---
-# Configure HashiCorp Vault on vault01 (HASHIVAULT.md): KV v2 at secret/, a file audit
+# Configure HashiCorp Vault on vault01 (vault-howto.md): KV v2 at secret/, a file audit
 # log, policies, and logins for you (userpass), Ansible (AppRole) and Kubernetes pods
 # (kubernetes auth). Idempotent: re-run after any change.
 #   ansible-playbook playbooks/hashivault-config.yml
@@ -498,7 +498,7 @@
 # ======================================================================================
 # Only with -e hv_revoke_root_token=true, and only after the checks above passed (the
 # admin login works). A new root token can be made later from 3 unseal keys:
-# vault operator generate-root (HASHIVAULT.md).
+# vault operator generate-root (vault-howto.md).
 - name: Revoke the root token
   hosts: vault_servers
   become: true

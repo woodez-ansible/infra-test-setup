@@ -1,6 +1,6 @@
 ---
 # Example: read a secret from HashiCorp Vault in a playbook, logging in with the
-# 'ansible' AppRole (HASHIVAULT.md). Copy the task into any playbook; the AppRole can
+# 'ansible' AppRole (vault-howto.md). Copy the task into any playbook; the AppRole can
 # read secret/ansible/* (policy ansible-read).
 #   ansible-playbook playbooks/hashivault-example.yml
 # Needs community.hashi_vault (requirements.yml) and hvac (requirements.txt), and

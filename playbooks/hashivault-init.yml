@@ -1,6 +1,6 @@
 ---
 # Initialize HashiCorp Vault on vault01 (once) and make it unseal itself on every start
-# (HASHIVAULT.md). Run after playbooks/hashivault.yml:
+# (vault-howto.md). Run after playbooks/hashivault.yml:
 #   ansible-playbook playbooks/hashivault-init.yml
 #
 # First run: `vault operator init` (5 key shares, 3 unseal). The output (all 5 shares +
