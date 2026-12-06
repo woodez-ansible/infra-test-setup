@@ -22,7 +22,7 @@
     hv_tls_dir: /opt/vault/tls
     hv_cli_env:
       VAULT_ADDR: "https://127.0.0.1:{{ hv_port }}"
-      VAULT_CACERT: "{{ hv_tls_dir }}/ca.crt"
+      VAULT_CACERT: /usr/local/share/ca-certificates/vault01-ca.crt   # world-readable copy
     hv_key_shares: 5
     hv_key_threshold: 3
     hv_unseal_dir: /etc/vault-unseal
@@ -130,6 +130,12 @@
         group: root
         mode: "0750"
 
+    - name: Create the vault.service drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/vault.service.d
+        state: directory
+        mode: "0755"
+
     # "+": runs as root (to read the key file) though vault.service runs as 'vault'.
     # ExecStartPost runs on every start, including Restart=on-failure after a crash.
     - name: Unseal on every start of vault.service
@@ -173,4 +179,4 @@
           - "{{ inventory_hostname }}: initialized {{ (hv_status.stdout | from_json).initialized }}, sealed {{ (hv_status.stdout | from_json).sealed }}, {{ (hv_status.stdout | from_json).n }} key shares / {{ (hv_status.stdout | from_json).t }} to unseal"
           - "root token: valid, policies {{ (hv_token.stdout | from_json).data.policies }}"
           - "unseal on start: ExecStartPost (vault.service.d/unseal.conf); {{ hv_key_threshold }} shares in {{ hv_unseal_keys_file }} (root, 0400)"
-          - "all {{ hv_key_shares }} shares + root token: {{ hv_init_file | relpath(playbook_dir ~ '/..') }} (encrypted, git-ignored). BACK IT UP."
+          - "all {{ hv_key_shares }} shares + root token: {{ hv_init_file }} (encrypted, git-ignored). BACK IT UP."
