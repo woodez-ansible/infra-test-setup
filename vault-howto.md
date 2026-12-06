@@ -166,23 +166,27 @@ This playbook does the following:
 - writes two example secrets
 
 On the first run, it also saves Ansible's AppRole login to
-**`playbooks/vars/hashivault-approle.yml`** (encrypted).
+**`playbooks/vars/hashivault-approle.yml`** (encrypted, git-ignored: it stays on the Mac).
 
 It finishes by logging in all three ways from the Mac and checking each login reads only
 what its policy allows (6 checks, 200 or 403).
 
-### 3.5 Revoke the root token
+### 3.5 The root token (kept; revoking it is optional)
 
-Once the checks pass, your `kwood` login (policy `admin`) does everything the root token
-did. Revoke the root token:
+**Decision (2026-12-05): the root token is kept.** It stays valid, stored encrypted in
+`playbooks/vars/hashivault-init.yml` with the unseal keys. It never expires and can do
+anything in Vault, so that file needs even more care: back it up off the Mac and never
+commit it. For daily use, log in as `kwood` (policy `admin`) instead.
+
+To revoke it later:
 
 ```bash
 ansible-playbook playbooks/hashivault-config.yml -e hv_revoke_root_token=true
 ```
 
-That play runs only if every check passed. Afterwards it confirms the token no longer
-works. Later runs of `hashivault-config.yml` log in as `kwood` instead. If you ever need
-a root token again, see [8.6](#86-get-a-root-token-again).
+That play runs only if every login check passed. Afterwards it confirms the token no
+longer works. Later runs of `hashivault-config.yml` then log in as `kwood`. A new root
+token can always be made from 3 unseal keys ([8.6](#86-get-a-root-token-again)).
 
 ### 3.6 Tools for playbooks that read Vault
 
@@ -425,8 +429,12 @@ Edit the playbook, template or policy file, then re-run the playbook it belongs 
 
 ### 8.6 Get a root token again
 
-The root token was revoked after setup. If you need one, for example if the `admin`
-policy breaks, make a new one from 3 unseal key shares:
+The root token from initialization is kept (§3.5). To use it, in a terminal only:
+`ansible-vault view playbooks/vars/hashivault-init.yml` (`root_token`), then
+`vault login` and paste it. Log out afterwards: `rm ~/.vault-token`.
+
+If it has been revoked and you need one, for example because the `admin` policy broke,
+make a new one from 3 unseal key shares:
 
 ```bash
 vault operator generate-root -init          # prints a nonce and a one-time password (OTP)
@@ -457,10 +465,10 @@ from the time it was taken.
 
 | What | Where | Needed for |
 |---|---|---|
-| `playbooks/vars/hashivault-init.yml` | your checkout (git-ignored). **Back it up off the Mac** | unsealing if vault01's key file is lost, a new root token, restoring a snapshot |
+| `playbooks/vars/hashivault-init.yml` | your checkout (git-ignored). **Back it up off the Mac** | the **root token** (kept, §3.5), unsealing if vault01's key file is lost, restoring a snapshot |
 | `.vault_pass` | your checkout (git-ignored). **Back it up separately** | opening any encrypted file in this repo |
 | `playbooks/vars/hashivault-users.yml` | encrypted, can be committed | your `kwood` password |
-| `playbooks/vars/hashivault-approle.yml` | encrypted, can be committed | Ansible's AppRole login (can be re-issued) |
+| `playbooks/vars/hashivault-approle.yml` | your checkout only (encrypted, git-ignored) | Ansible's AppRole login. If lost, re-issue it (§8.4) |
 | Snapshots | wherever you saved them | restoring data |
 
 ### 9.3 Recover from...
@@ -471,7 +479,7 @@ from the time it was taken.
 | `/etc/vault-unseal/keys` lost | `ansible-playbook playbooks/hashivault-init.yml` |
 | TLS certificate close to expiry | re-run `hashivault.yml`: it re-issues when fewer than 30 days are left, and reloads Vault without sealing it |
 | vault01 lost, snapshot available | rebuild the VM (§3.1), then run `hashivault.yml`. Move the old `hashivault-init.yml` aside, run `hashivault-init.yml` (a new, empty Vault), then `vault operator raft snapshot restore -force <file>`. The restored data uses the **old** unseal keys: put the old `hashivault-init.yml` back and re-run `hashivault-init.yml`. Clients need the new `ca.crt` if the CA was recreated |
-| Admin password forgotten | log in with a root token ([8.6](#86-get-a-root-token-again)), then set a new password (§8.4) |
+| Admin password forgotten | log in with the root token ([8.6](#86-get-a-root-token-again)), then set a new password (§8.4) |
 
 ---
 
@@ -506,6 +514,9 @@ from the time it was taken.
 - **No secrets in the repo in plain text.** Keys, tokens, passwords and AppRole IDs live
   only in Ansible-Vault-encrypted files. The playbooks pass them to Vault on stdin, in
   `no_log` tasks, never on a command line.
+- **The root token is kept** (§3.5): unlimited and non-expiring. Whoever can open
+  `playbooks/vars/hashivault-init.yml` (the file + `.vault_pass`) owns Vault. Revoke it
+  any time with `-e hv_revoke_root_token=true`.
 - **Admin access** is the `kwood` userpass login (`admin` policy = full access). Keep the
   password strong. Tokens expire after 8 h (max 24 h).
 - **Least privilege for machines.** Ansible reads only `secret/ansible/*`; each
@@ -531,7 +542,7 @@ from the time it was taken.
 | `files/hashivault/ca.crt` | private CA certificate (public; clients trust it) |
 | `playbooks/vars/hashivault-init.yml` | **unseal keys + root token, encrypted, git-ignored: back up** |
 | `playbooks/vars/hashivault-users.yml` | your admin password, encrypted |
-| `playbooks/vars/hashivault-approle.yml` | Ansible's AppRole login, encrypted |
+| `playbooks/vars/hashivault-approle.yml` | Ansible's AppRole login, encrypted, git-ignored (local only) |
 | `requirements.yml`, `requirements.txt` | `community.hashi_vault`, `hvac` (§3.6) |
 
 On vault01:
