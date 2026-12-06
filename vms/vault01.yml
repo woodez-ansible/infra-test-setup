@@ -1,0 +1,12 @@
+---
+# HashiCorp Vault server (single node, Raft storage, auto-unseal on boot).
+# Vault itself is installed by playbooks/hashivault.yml, not by the VM pipeline.
+vm_name: vault01
+vm_vcpus: 2
+vm_memory_mib: 2048
+vm_disk_gib: 20
+vm_ubuntu_release: "26.04"
+vm_description: "HashiCorp Vault (secrets)"
+# vdb: Vault Raft data + snapshots, formatted and mounted at /opt/vault/data by
+# playbooks/hashivault.yml. Sized up front: disks can't be resized later.
+vm_extra_disks: [{size_gib: 20}]
