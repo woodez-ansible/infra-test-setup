@@ -1,10 +1,15 @@
 ---
 # Example: read a secret from HashiCorp Vault in a playbook, logging in with the
-# 'ansible' AppRole (HASHIVAULT.md). Copy the lookup into any playbook; it can read
-# secret/ansible/* (policy ansible-read).
+# 'ansible' AppRole (HASHIVAULT.md). Copy the task into any playbook; the AppRole can
+# read secret/ansible/* (policy ansible-read).
 #   ansible-playbook playbooks/hashivault-example.yml
 # Needs community.hashi_vault (requirements.yml) and hvac (requirements.txt), and
 # playbooks/vars/hashivault-approle.yml (written by playbooks/hashivault-config.yml).
+#
+# Use the MODULE (a task + register), not the vault_kv2_get lookup, when running from
+# a Mac: lookups run inside Ansible's forked worker, and there the HTTP library's macOS
+# proxy check crashes it ("A worker was found in a dead state"). The lookup works if
+# you run with no_proxy='*' set, or on Linux.
 - name: Read a secret from HashiCorp Vault
   hosts: localhost
   connection: local
@@ -16,14 +21,20 @@
   vars:
     hv_url: "https://{{ hostvars[groups['vault_servers'][0]].ansible_host }}:8200"
     hv_ca: "{{ playbook_dir }}/../files/hashivault/ca.crt"
-    # Evaluated when used; each use logs in again (tokens last 1 h)
-    example: >-
-      {{ lookup('community.hashi_vault.vault_kv2_get', 'ansible/example',
-                engine_mount_point='secret', url=hv_url, ca_cert=hv_ca,
-                auth_method='approle', role_id=vault_hv_approle_role_id,
-                secret_id=vault_hv_approle_secret_id) }}
 
   tasks:
+    - name: Read secret/ansible/example
+      community.hashi_vault.vault_kv2_get:
+        url: "{{ hv_url }}"
+        ca_cert: "{{ hv_ca }}"
+        auth_method: approle
+        role_id: "{{ vault_hv_approle_role_id }}"
+        secret_id: "{{ vault_hv_approle_secret_id }}"
+        engine_mount_point: secret
+        path: ansible/example
+      register: example
+      no_log: true                      # the result holds the secret's values
+
     - name: Show the example secret (not a real secret)
       ansible.builtin.debug:
         msg: "secret/ansible/example: message = {{ example.secret.message }} (version {{ example.metadata.version }})"
