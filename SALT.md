@@ -55,7 +55,8 @@ To see the password (terminal only; don't paste it anywhere):
 ## Windows minions
 
 `playbooks/salt-minion-windows.yml` installs **salt-minion 3008.5** (same version as the
-master) on the Windows VMs in the `windows_vms` inventory group (`win01`) over WinRM:
+master) on the Windows VMs in the `windows_vms` inventory group over WinRM. The group is
+empty since `win01` was removed (PR #32); the examples below still use `win01`:
 
 ```bash
 source .venv/bin/activate
