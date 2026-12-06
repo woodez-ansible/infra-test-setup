@@ -1,0 +1,23 @@
+# Managed by Ansible (playbooks/hashivault.yml); local edits are overwritten.
+# HashiCorp Vault {{ hv_version }}: single node, integrated (Raft) storage. HASHIVAULT.md.
+
+ui = true
+
+# Recommended for integrated storage (Raft uses mmap); swap is off on this VM instead.
+disable_mlock = true
+
+api_addr     = "https://{{ hv_ip }}:{{ hv_port }}"
+cluster_addr = "https://{{ hv_ip }}:{{ hv_cluster_port }}"
+
+storage "raft" {
+  path    = "{{ hv_raft_dir }}"
+  node_id = "{{ inventory_hostname }}"
+}
+
+listener "tcp" {
+  address         = "0.0.0.0:{{ hv_port }}"
+  cluster_address = "{{ hv_ip }}:{{ hv_cluster_port }}"
+  tls_cert_file   = "{{ hv_tls_dir }}/tls.crt"
+  tls_key_file    = "{{ hv_tls_dir }}/tls.key"
+  tls_min_version = "tls12"
+}
