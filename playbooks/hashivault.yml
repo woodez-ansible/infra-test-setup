@@ -37,7 +37,9 @@
     hv_cert_sans: "IP:{{ hv_ip }},IP:127.0.0.1,DNS:{{ inventory_hostname }},DNS:localhost"
     hv_cli_env:
       VAULT_ADDR: "https://127.0.0.1:{{ hv_port }}"
-      VAULT_CACERT: "{{ hv_tls_dir }}/ca.crt"
+      # World-readable copy (the package makes /opt/vault/tls 0700, vault only), so the
+      # CLI works for every user, not just root
+      VAULT_CACERT: /usr/local/share/ca-certificates/vault01-ca.crt
 
   handlers:
     - name: Restart vault

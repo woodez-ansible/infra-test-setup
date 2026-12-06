@@ -1,0 +1,182 @@
+---
+# Initialize HashiCorp Vault on vault01 (once) and make it unseal itself on every start
+# (HASHIVAULT.md). Run after playbooks/hashivault.yml:
+#   ansible-playbook playbooks/hashivault-init.yml
+#
+# First run: `vault operator init` (5 key shares, 3 unseal). The output (all 5 shares +
+# the root token) is piped straight into ansible-vault and saved ENCRYPTED, on this
+# machine only, as playbooks/vars/hashivault-init.yml (git-ignored). It is never shown,
+# logged, or written anywhere in plain text. Back that file up: it is the only way to
+# recover Vault if vault01's key file is lost.
+# Every run: puts 3 shares on vault01 (root-only) and installs the auto-unseal hook.
+#
+# Auto-unseal trade-off (accepted): the unseal keys sit on the same VM as the data, so
+# root on vault01, or root on compute02 (which can read its disk), can read every secret.
+- name: Initialize HashiCorp Vault and unseal it on every start
+  hosts: vault_servers
+  become: true
+  gather_facts: false
+
+  vars:
+    hv_port: 8200
+    hv_tls_dir: /opt/vault/tls
+    hv_cli_env:
+      VAULT_ADDR: "https://127.0.0.1:{{ hv_port }}"
+      VAULT_CACERT: /usr/local/share/ca-certificates/vault01-ca.crt   # world-readable copy
+    hv_key_shares: 5
+    hv_key_threshold: 3
+    hv_unseal_dir: /etc/vault-unseal
+    hv_unseal_keys_file: "{{ hv_unseal_dir }}/keys"
+    hv_init_file: "{{ playbook_dir }}/vars/hashivault-init.yml"
+
+  tasks:
+    # ---------- State + safety checks ----------
+    # rc: 0 unsealed, 2 sealed, 1 error
+    - name: Read Vault's state
+      ansible.builtin.command: vault status -format=json
+      environment: "{{ hv_cli_env }}"
+      register: hv_status
+      changed_when: false
+      failed_when: hv_status.rc == 1
+
+    - name: Look for the saved init file on this machine
+      ansible.builtin.stat:
+        path: "{{ hv_init_file }}"
+      delegate_to: localhost
+      become: false
+      register: hv_init_stat
+
+    - name: Refuse to overwrite saved keys, or to run without them
+      ansible.builtin.assert:
+        that:
+          - (hv_status.stdout | from_json).initialized or not hv_init_stat.stat.exists
+          - not (hv_status.stdout | from_json).initialized or hv_init_stat.stat.exists
+        fail_msg: >-
+          Vault initialized = {{ (hv_status.stdout | from_json).initialized }}, but
+          {{ hv_init_file }} {{ 'exists' if hv_init_stat.stat.exists else 'is missing' }}.
+          Uninitialized + file exists: the file holds keys for an earlier Vault; move it
+          aside first. Initialized + file missing: restore the file from your backup.
+        quiet: true
+
+    # ---------- One-time initialization ----------
+    # If saving fails after init, the keys are lost. Vault holds no data yet, so the fix
+    # is: stop vault, empty /opt/vault/data/raft, start vault, re-run this playbook.
+    - name: Initialize (first run only)
+      when: not (hv_status.stdout | from_json).initialized
+      block:
+        - name: vault operator init ({{ hv_key_shares }} key shares, {{ hv_key_threshold }} to unseal)
+          ansible.builtin.command:
+            argv:
+              - vault
+              - operator
+              - init
+              - "-key-shares={{ hv_key_shares }}"
+              - "-key-threshold={{ hv_key_threshold }}"
+              - -format=json
+          environment: "{{ hv_cli_env }}"
+          register: hv_init_out
+          no_log: true
+
+        - name: Save the keys and root token encrypted on this machine (stdin, never plain on disk)
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python | dirname }}/ansible-vault"
+              - encrypt
+              - --output
+              - "{{ hv_init_file }}"
+              - "-"
+            stdin: "{{ {'hv_init': hv_init_out.stdout | from_json} | to_nice_yaml }}"
+            chdir: "{{ playbook_dir | dirname }}"     # repo root: ansible.cfg -> .vault_pass
+          delegate_to: localhost
+          become: false
+          no_log: true
+
+    - name: Load the keys and root token (decrypts the saved file)
+      ansible.builtin.include_vars:
+        file: "{{ hv_init_file }}"
+      no_log: true
+
+    - name: Check the saved file holds {{ hv_key_shares }} key shares and a root token
+      ansible.builtin.assert:
+        that:
+          - hv_init.unseal_keys_b64 | length == hv_key_shares
+          - hv_init.root_token | default('') | length > 0
+        quiet: true
+      no_log: true
+
+    # ---------- Auto-unseal ----------
+    - name: Create the key directory (root only)
+      ansible.builtin.file:
+        path: "{{ hv_unseal_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Put {{ hv_key_threshold }} key shares on vault01 (root only)
+      ansible.builtin.copy:
+        dest: "{{ hv_unseal_keys_file }}"
+        content: "{{ hv_init.unseal_keys_b64[:hv_key_threshold] | join('\n') }}\n"
+        owner: root
+        group: root
+        mode: "0400"
+      no_log: true
+
+    - name: Install the unseal script
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/hashivault/vault-unseal.sh.j2"
+        dest: /usr/local/sbin/vault-unseal
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Create the vault.service drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/vault.service.d
+        state: directory
+        mode: "0755"
+
+    # "+": runs as root (to read the key file) though vault.service runs as 'vault'.
+    # ExecStartPost runs on every start, including Restart=on-failure after a crash.
+    - name: Unseal on every start of vault.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/vault.service.d/unseal.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/hashivault-init.yml)
+          [Service]
+          ExecStartPost=+/usr/local/sbin/vault-unseal
+      register: hv_dropin
+
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: hv_dropin is changed
+
+    - name: Unseal now
+      ansible.builtin.command: /usr/local/sbin/vault-unseal
+      register: hv_unseal
+      changed_when: "'vault-unseal: unsealed' in hv_unseal.stdout"
+
+    # ---------- Checks ----------
+    - name: Read Vault's state again
+      ansible.builtin.command: vault status -format=json
+      environment: "{{ hv_cli_env }}"
+      register: hv_status
+      changed_when: false
+      failed_when: hv_status.rc != 0      # 0 = unsealed
+
+    - name: Check the root token works
+      ansible.builtin.command: vault token lookup -format=json
+      environment: "{{ hv_cli_env | combine({'VAULT_TOKEN': hv_init.root_token}) }}"
+      register: hv_token
+      changed_when: false
+      no_log: true
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }}: initialized {{ (hv_status.stdout | from_json).initialized }}, sealed {{ (hv_status.stdout | from_json).sealed }}, {{ (hv_status.stdout | from_json).n }} key shares / {{ (hv_status.stdout | from_json).t }} to unseal"
+          - "root token: valid, policies {{ (hv_token.stdout | from_json).data.policies }}"
+          - "unseal on start: ExecStartPost (vault.service.d/unseal.conf); {{ hv_key_threshold }} shares in {{ hv_unseal_keys_file }} (root, 0400)"
+          - "all {{ hv_key_shares }} shares + root token: {{ hv_init_file }} (encrypted, git-ignored). BACK IT UP."

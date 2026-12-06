@@ -227,6 +227,8 @@ __marimo__/
 collections/
 group_vars/**/vault.yml.dec
 .vault_pass
+# HashiCorp Vault unseal keys + root token (encrypted, but never in git; back it up)
+playbooks/vars/hashivault-init.yml
 
 # Local-only docs
 CLAUDE.md
