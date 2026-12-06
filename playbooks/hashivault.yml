@@ -1,0 +1,340 @@
+---
+# HashiCorp Vault server on vault01 (HASHIVAULT.md): install, TLS, config, firewall.
+#   ansible-playbook playbooks/hashivault.yml
+# Idempotent; re-run to apply changes. Leaves Vault running but NOT initialized on first
+# run (initialize + auto-unseal is a separate step). "hv_" = HashiCorp Vault, to keep it
+# apart from Ansible Vault.
+- name: HashiCorp Vault server
+  hosts: vault_servers
+  become: true
+  gather_facts: false
+
+  vars:
+    # Vault Community 2.2.2 (2026-11-12). The apt pin keeps it on 2.2.x; bump
+    # hv_version for patch releases, hv_series + hv_version for a new minor.
+    hv_series: "2.2"
+    hv_version: "2.2.2"
+    hv_repo_url: https://apt.releases.hashicorp.com
+    hv_key_url: https://apt.releases.hashicorp.com/gpg
+    # "HashiCorp Security (HashiCorp Package Signing)", fingerprint
+    # D55C 0D1A C78A 8D81 26CB 631C FC9C A96A CA02 6560 (current since 2026-09-10, per
+    # hashicorp.com/trust/security). File SHA-256:
+    hv_key_sha256: 1df7d66b79352bab45388511079f74987568672a8ed6395053a050b61f6c5430
+    hv_key_file: /etc/apt/keyrings/hashicorp-archive-keyring.asc
+    hv_ip: "{{ ansible_host }}"                 # 192.168.2.128 (router DHCP reservation)
+    hv_port: 8200
+    hv_cluster_port: 8201
+    hv_data_disk: /dev/vdb                      # vms/vault01.yml vm_extra_disks[0]
+    hv_data_dir: /opt/vault/data                # mount point of the data disk
+    hv_raft_dir: /opt/vault/data/raft
+    hv_tls_dir: /opt/vault/tls
+    # Private CA that signs vault01's certificate. Its key stays on vault01 (root only);
+    # its certificate is fetched into the repo for clients (the Mac, Kubernetes).
+    hv_ca_dir: /etc/vault-ca
+    hv_ca_local: "{{ playbook_dir }}/../files/hashivault/ca.crt"
+    hv_cert_days: 825
+    hv_cert_renew_seconds: 2592000              # re-issue when < 30 days are left
+    hv_cert_sans: "IP:{{ hv_ip }},IP:127.0.0.1,DNS:{{ inventory_hostname }},DNS:localhost"
+    hv_cli_env:
+      VAULT_ADDR: "https://127.0.0.1:{{ hv_port }}"
+      VAULT_CACERT: "{{ hv_tls_dir }}/ca.crt"
+
+  handlers:
+    - name: Restart vault
+      ansible.builtin.service:
+        name: vault
+        state: restarted
+
+    # SIGHUP: Vault re-reads its TLS certificate without restarting (a restart seals it)
+    - name: Reload vault
+      ansible.builtin.service:
+        name: vault
+        state: reloaded
+
+  tasks:
+    # ---------- Data disk (before the package: its postinst chowns /opt/vault) ----------
+    - name: Check there is no swap (disable_mlock relies on it)
+      ansible.builtin.command: swapon --noheadings --show
+      register: swap
+      changed_when: false
+      failed_when: swap.stdout | trim | length > 0
+
+    - name: Format the data disk {{ hv_data_disk }} (ext4, label vaultdata; only if blank)
+      community.general.filesystem:
+        dev: "{{ hv_data_disk }}"
+        fstype: ext4
+        opts: -L vaultdata
+
+    - name: Mount the data disk at {{ hv_data_dir }}
+      ansible.posix.mount:
+        path: "{{ hv_data_dir }}"
+        src: LABEL=vaultdata
+        fstype: ext4
+        opts: defaults,nofail
+        state: mounted
+
+    # ---------- Package: HashiCorp's signed repo, pinned ----------
+    - name: Install HashiCorp's signing key (SHA-256 checked)
+      ansible.builtin.get_url:
+        url: "{{ hv_key_url }}"
+        dest: "{{ hv_key_file }}"
+        checksum: "sha256:{{ hv_key_sha256 }}"
+        mode: "0644"
+
+    - name: Read the Ubuntu codename
+      ansible.builtin.command: lsb_release -cs
+      register: codename
+      changed_when: false
+
+    - name: Add the HashiCorp apt repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/hashicorp.sources
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/hashivault.yml); local edits are overwritten
+          Types: deb
+          URIs: {{ hv_repo_url }}
+          Suites: {{ codename.stdout }}
+          Components: main
+          Signed-By: {{ hv_key_file }}
+
+    - name: Pin vault to {{ hv_series }}.x
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/vault-pin-1001
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/hashivault.yml); local edits are overwritten
+          Package: vault
+          Pin: version {{ hv_series }}.*
+          Pin-Priority: 1001
+
+    - name: Install vault {{ hv_version }}
+      ansible.builtin.apt:
+        name: "vault={{ hv_version }}-*"
+        update_cache: true
+        allow_change_held_packages: true
+
+    - name: Hold the vault package (upgrades are deliberate version bumps here)
+      ansible.builtin.dpkg_selections:
+        name: vault
+        selection: hold
+
+    - name: Create the Raft directory
+      ansible.builtin.file:
+        path: "{{ hv_raft_dir }}"
+        state: directory
+        owner: vault
+        group: vault
+        mode: "0700"
+
+    - name: Vault owns the data disk
+      ansible.builtin.file:
+        path: "{{ hv_data_dir }}"
+        owner: vault
+        group: vault
+        mode: "0750"
+
+    # ---------- TLS: private CA + server certificate ----------
+    - name: Create the CA directory (root only)
+      ansible.builtin.file:
+        path: "{{ hv_ca_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Create the private CA (once, 10 years)
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - ec
+          - -pkeyopt
+          - ec_paramgen_curve:P-256
+          - -nodes
+          - -days
+          - "3650"
+          - -subj
+          - "/CN=vault01 private CA"
+          - -addext
+          - basicConstraints=critical,CA:TRUE,pathlen:0
+          - -addext
+          - keyUsage=critical,keyCertSign,cRLSign
+          - -keyout
+          - "{{ hv_ca_dir }}/ca.key"
+          - -out
+          - "{{ hv_ca_dir }}/ca.crt"
+        creates: "{{ hv_ca_dir }}/ca.crt"
+
+    - name: Check the server certificate exists and has 30+ days left
+      ansible.builtin.command:
+        argv: [openssl, x509, -noout, -checkend, "{{ hv_cert_renew_seconds }}", -in, "{{ hv_tls_dir }}/tls.crt"]
+      register: cert_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check the server certificate is signed by the private CA
+      ansible.builtin.command:
+        argv: [openssl, verify, -CAfile, "{{ hv_ca_dir }}/ca.crt", "{{ hv_tls_dir }}/tls.crt"]
+      register: cert_verify
+      changed_when: false
+      failed_when: false
+
+    # Replaces the package's self-signed "CN=Vault" certificate on the first run
+    - name: Issue the server certificate ({{ hv_cert_days }} days)
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -CA
+          - "{{ hv_ca_dir }}/ca.crt"
+          - -CAkey
+          - "{{ hv_ca_dir }}/ca.key"
+          - -newkey
+          - ec
+          - -pkeyopt
+          - ec_paramgen_curve:P-256
+          - -nodes
+          - -days
+          - "{{ hv_cert_days }}"
+          - -subj
+          - "/CN={{ inventory_hostname }}"
+          - -addext
+          - "subjectAltName={{ hv_cert_sans }}"
+          - -addext
+          - basicConstraints=critical,CA:FALSE
+          - -addext
+          - keyUsage=critical,digitalSignature
+          - -addext
+          - extendedKeyUsage=serverAuth
+          - -keyout
+          - "{{ hv_tls_dir }}/tls.key"
+          - -out
+          - "{{ hv_tls_dir }}/tls.crt"
+      when: cert_check.rc != 0 or cert_verify.rc != 0
+      notify: Reload vault
+
+    - name: Publish the CA certificate next to the server certificate
+      ansible.builtin.copy:
+        src: "{{ hv_ca_dir }}/ca.crt"
+        dest: "{{ hv_tls_dir }}/ca.crt"
+        remote_src: true
+        owner: vault
+        group: vault
+        mode: "0644"
+
+    - name: Vault owns its certificate and key
+      ansible.builtin.file:
+        path: "{{ hv_tls_dir }}/{{ item.name }}"
+        owner: vault
+        group: vault
+        mode: "{{ item.mode }}"
+      loop:
+        - {name: tls.crt, mode: "0644"}
+        - {name: tls.key, mode: "0600"}
+
+    - name: Trust the private CA on vault01 itself
+      ansible.builtin.copy:
+        src: "{{ hv_ca_dir }}/ca.crt"
+        dest: /usr/local/share/ca-certificates/vault01-ca.crt
+        remote_src: true
+        mode: "0644"
+      register: ca_trust
+
+    - name: Update the system trust store
+      ansible.builtin.command: update-ca-certificates
+      when: ca_trust is changed
+
+    - name: Copy the CA certificate into the repo (files/hashivault/ca.crt; public)
+      ansible.builtin.fetch:
+        src: "{{ hv_ca_dir }}/ca.crt"
+        dest: "{{ hv_ca_local }}"
+        flat: true
+
+    # ---------- Config + service ----------
+    - name: Configure Vault
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/hashivault/vault.hcl.j2"
+        dest: /etc/vault.d/vault.hcl
+        owner: vault
+        group: vault
+        mode: "0640"
+      notify: Restart vault
+
+    - name: Point the vault CLI on vault01 at the local server
+      ansible.builtin.copy:
+        dest: /etc/profile.d/vault.sh
+        mode: "0644"
+        content: |
+          # Managed by Ansible (playbooks/hashivault.yml)
+          export VAULT_ADDR={{ hv_cli_env.VAULT_ADDR }}
+          export VAULT_CACERT={{ hv_cli_env.VAULT_CACERT }}
+
+    - name: Run Vault at boot
+      ansible.builtin.service:
+        name: vault
+        enabled: true
+        state: started
+
+    - name: Apply config changes now
+      ansible.builtin.meta: flush_handlers
+
+    # ---------- Firewall: SSH and the Vault API only ----------
+    - name: Allow SSH and the Vault API
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["22", "{{ hv_port }}"]
+
+    - name: Enable UFW (deny other incoming)
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    # ---------- Checks ----------
+    - name: Wait for the Vault API
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ hv_port }}"
+        timeout: 60
+
+    # rc: 0 unsealed, 2 sealed (expected before initialization), 1 error
+    - name: vault status (on vault01)
+      ansible.builtin.command: vault status -format=json
+      environment: "{{ hv_cli_env }}"
+      register: hv_status
+      changed_when: false
+      failed_when: hv_status.rc == 1
+
+    - name: Check the version and storage
+      ansible.builtin.assert:
+        that:
+          - (hv_status.stdout | from_json).version == hv_version
+          - (hv_status.stdout | from_json).storage_type == 'raft'
+        fail_msg: "{{ hv_status.stdout }}"
+        quiet: true
+
+    # From the Mac, over the LAN and through UFW, trusting only the private CA
+    - name: Health check from this machine (TLS verified against files/hashivault/ca.crt)
+      ansible.builtin.uri:
+        url: "https://{{ hv_ip }}:{{ hv_port }}/v1/sys/health"
+        ca_path: "{{ hv_ca_local }}"
+        validate_certs: true
+        # 200 active, 501 not initialized, 503 sealed
+        status_code: [200, 501, 503]
+      delegate_to: localhost
+      become: false
+      register: hv_health
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }}: Vault {{ (hv_status.stdout | from_json).version }}, storage {{ (hv_status.stdout | from_json).storage_type }}"
+          - "initialized: {{ (hv_status.stdout | from_json).initialized }}, sealed: {{ (hv_status.stdout | from_json).sealed }}"
+          - "https://{{ hv_ip }}:{{ hv_port }} from this machine: HTTP {{ hv_health.status }} (TLS verified)"
+          - "CA certificate: files/hashivault/ca.crt"
