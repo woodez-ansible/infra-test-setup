@@ -50,6 +50,42 @@ arc_max_runners: 2
 ghcr_pull_user: kevinwood75              # owner of the read:packages PAT in the vault
 app_domain: apexkube.xyz                 # apps get http://<app>.apexkube.xyz via Gateway "public"
 
+# Deploy runners: one ARC scale set per GitHub org, all named k8s-deploy, so every
+# org's workflows use runs-on: k8s-deploy. All use the same ARC GitHub App
+# (arc_github_app_id / _private_key), installed once per org.
+arc_orgs:
+  - org: "{{ github_org }}"                       # woodez: the original set, unchanged
+    release: "{{ arc_runner_set_name }}"           # Helm release name in arc-runners
+    secret: arc-github-app
+    runner_group: "{{ arc_runner_group }}"
+    installation_id: "{{ arc_github_app_installation_id }}"
+  - org: apexkube-devops                          # POC repos (poc-template); GitHub Free
+    release: k8s-deploy-apexkube-devops
+    secret: arc-github-app-apexkube-devops
+    runner_group: Default                         # Free has no custom runner groups
+    installation_id: "{{ arc_github_app_installation_id_apexkube_devops }}"
+
+# Admin runner for the onboard-app / offboard-app workflows. Registered to ONE repo,
+# not an org: on GitHub Free every org runner is open to every repo in the org.
+# Its pods run as the app-onboarder ServiceAccount (templates/k8s/app-onboarder-rbac.yaml.j2).
+arc_admin_runner:
+  repo: apexkube-devops/platform-admin
+  release: k8s-admin                              # workflows use: runs-on: k8s-admin
+  secret: arc-github-app-apexkube-devops          # same installation as the org's deploy set
+  service_account: app-onboarder
+  max_runners: 1
+
+# Namespaces the onboarder must never touch (same list as app-onboard.yml)
+reserved_namespaces: [default, kube-system, kube-public, kube-node-lease, calico-system,
+                      calico-apiserver, tigera-operator, metallb-system, envoy-gateway-system,
+                      gateway, local-path-storage, arc-systems, arc-runners,
+                      vault-secrets-operator-system]
+
+# ---------- Vault Secrets Operator (syncs secret/k8s/<ns>/* into Kubernetes Secrets) ----------
+vso_chart_version: "1.6.2"
+vso_namespace: vault-secrets-operator-system
+vso_vault_addr: "https://{{ hostvars[groups['vault_servers'][0]].ansible_host }}:8200"
+
 # Per-app namespace limits (workers have ~2.4 GiB free each)
 app_quota:
   requests_cpu: "1"
@@ -63,5 +99,6 @@ app_default_requests: { cpu: 50m,  memory: 64Mi }
 # Secrets (inventory/group_vars/k8s_cluster/vault.yml, encrypted)
 arc_github_app_id: "{{ vault_arc_github_app_id }}"
 arc_github_app_installation_id: "{{ vault_arc_github_app_installation_id }}"
+arc_github_app_installation_id_apexkube_devops: "{{ vault_arc_github_app_installation_id_apexkube_devops }}"
 arc_github_app_private_key: "{{ vault_arc_github_app_private_key }}"
 ghcr_pull_token: "{{ vault_ghcr_pull_token }}"
