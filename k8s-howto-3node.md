@@ -386,10 +386,10 @@ Developers deploy with GitHub Actions; their guide is [dev-howto-k8s.md](dev-how
 |---|---|
 | ARC controller | `arc-systems` (Helm release `arc`, chart 0.15.0) |
 | Runner scale set `k8s-deploy` | `arc-runners` (Helm release `k8s-deploy`); org `woodez`, runner group `k8s-deploy` |
-| Runner scale set `k8s-deploy` for `apexkube-devops` | `arc-runners` (Helm release `k8s-deploy-apexkube-devops`); runner group `Default` (GitHub Free) |
+| Runner scale set `k8s-deploy` for `apexkube-devops` | `arc-runners-apexkube-devops` (Helm release `k8s-deploy-apexkube-devops`); runner group `Default` (GitHub Free). Its own namespace, because the chart names its ServiceAccount and Roles after the scale set name |
 | Admin runner `k8s-admin` | `arc-runners` (Helm release `k8s-admin`); repo `apexkube-devops/platform-admin` only; pods run as ServiceAccount `app-onboarder` |
 | Onboarder permissions | ClusterRole `app-onboarder` + ValidatingAdmissionPolicy `app-onboarder-reserved-namespaces` (`templates/k8s/app-onboarder-rbac.yaml.j2`) |
-| GitHub App credentials | Secrets `arc-runners/arc-github-app` (woodez) and `arc-runners/arc-github-app-apexkube-devops`, from the vault |
+| GitHub App credentials | Secrets `arc-runners/arc-github-app` (woodez), and `arc-github-app-apexkube-devops` in both `arc-runners-apexkube-devops` and `arc-runners` (for the admin runner), from the vault |
 | Vault Secrets Operator | `vault-secrets-operator-system` (Helm release `vault-secrets-operator`), default VaultConnection to vault01; ClusterRole `vault-secrets-edit` (aggregated into `edit`) |
 | GHCR pull token | Secret `ghcr-pull` in each app namespace, from the vault |
 | Route permissions | ClusterRole `gateway-routes-edit` (aggregated into `edit`) |
