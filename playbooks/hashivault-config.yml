@@ -40,6 +40,11 @@
     hv_k8s_host: "https://{{ hostvars['master'].ansible_host }}:6443"
     hv_kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/homelab.conf"
     hv_k8s_namespaces: [k8s-deploy-demo]    # role + policy k8s-<ns> each: secret/k8s/<ns>/*
+    # GitHub Actions OIDC login for apexkube-devops/platform-admin (onboard-app workflows).
+    # Vault fetches GitHub's signing keys, so vault01 needs outbound HTTPS to GitHub.
+    hv_gh_jwt_mount: jwt-github
+    hv_gh_oidc_issuer: https://token.actions.githubusercontent.com
+    hv_gh_admin_repo: apexkube-devops/platform-admin
     hv_example_secrets:
       - {path: secret/ansible/example, message: "hello from Vault (secret/ansible/example)"}
       - {path: secret/k8s/k8s-deploy-demo/example, message: "hello from Vault (secret/k8s/k8s-deploy-demo/example)"}
@@ -185,7 +190,8 @@
           ansible.builtin.set_fact:
             hv_policies: >-
               {{ [{'name': 'admin', 'rules': lookup('file', hv_files ~ '/policies/admin.hcl')},
-                  {'name': 'ansible-read', 'rules': lookup('file', hv_files ~ '/policies/ansible-read.hcl')}]
+                  {'name': 'ansible-read', 'rules': lookup('file', hv_files ~ '/policies/ansible-read.hcl')},
+                  {'name': 'platform-admin-onboarder', 'rules': lookup('file', hv_files ~ '/policies/platform-admin-onboarder.hcl')}]
                  + hv_k8s_policies }}
 
         - name: Read the current policies
@@ -376,6 +382,32 @@
             or d.bound_service_account_namespaces | default([]) != [item.item]
             or d.token_policies | default([]) != ['k8s-' ~ item.item]
             or d.token_ttl | default(0) != 3600
+
+        # ---------- GitHub Actions OIDC: role platform-admin for the onboarding workflows ----------
+        - name: Enable the jwt auth method at {{ hv_gh_jwt_mount }}/
+          ansible.builtin.command: vault auth enable -path={{ hv_gh_jwt_mount }} jwt
+          environment: "{{ hv_cli_env }}"
+          when: (hv_gh_jwt_mount ~ '/') not in (hv_auths.stdout | from_json)
+
+        - name: Point {{ hv_gh_jwt_mount }} at GitHub's OIDC issuer
+          ansible.builtin.command:
+            argv: [vault, write, "auth/{{ hv_gh_jwt_mount }}/config",
+                   "oidc_discovery_url={{ hv_gh_oidc_issuer }}", "bound_issuer={{ hv_gh_oidc_issuer }}"]
+          environment: "{{ hv_cli_env }}"
+          changed_when: true
+
+        - name: Role platform-admin (only {{ hv_gh_admin_repo }}, only on main, 15-minute tokens)
+          ansible.builtin.command:
+            argv: [vault, write, "auth/{{ hv_gh_jwt_mount }}/role/platform-admin", "-"]
+            stdin: >-
+              {{ {'role_type': 'jwt',
+                  'user_claim': 'actor',
+                  'bound_audiences': ['https://github.com/' ~ hv_gh_admin_repo.split('/')[0]],
+                  'bound_claims': {'repository': hv_gh_admin_repo, 'ref': 'refs/heads/main'},
+                  'token_policies': ['platform-admin-onboarder'],
+                  'token_ttl': '15m', 'token_max_ttl': '30m'} | to_json }}
+          environment: "{{ hv_cli_env }}"
+          changed_when: true
 
         # ---------- Example secrets (used by the checks and playbooks/hashivault-example.yml) ----------
         - name: Look for the example secrets

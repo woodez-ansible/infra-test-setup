@@ -5,6 +5,7 @@
 # GitHub App used by Actions Runner Controller (see k8s-howto-3node.md, "CI/CD: one-time setup")
 vault_arc_github_app_id: "CHANGE_ME"                 # App ID (or Client ID) from the App's settings page
 vault_arc_github_app_installation_id: "CHANGE_ME"    # number at the end of the installation URL
+vault_arc_github_app_installation_id_apexkube_devops: "CHANGE_ME"   # same App, installed on apexkube-devops
 vault_arc_github_app_private_key: |
   -----BEGIN RSA PRIVATE KEY-----
   CHANGE_ME

@@ -1,0 +1,80 @@
+# {{ ansible_managed }}
+# Identity for the onboard-app / offboard-app workflows (apexkube-devops/platform-admin),
+# used only by the repo-level admin runner. Enough to do what app-onboard.yml does,
+# and no more: no cluster-admin, no access to workloads, nodes or cluster config.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ arc_admin_runner.service_account }}
+  namespace: arc-runners
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: app-onboarder
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [resourcequotas, limitranges, serviceaccounts, secrets]
+    verbs: [get, list, create, update, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, list, create, update, patch, delete]
+  # May bind the built-in "edit" role (the deploy token's role) and nothing else.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [edit]
+    verbs: [bind]
+  # For the "deploy token can do exactly what it should" check.
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: app-onboarder
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: app-onboarder
+subjects:
+  - kind: ServiceAccount
+    name: {{ arc_admin_runner.service_account }}
+    namespace: arc-runners
+---
+# RBAC can't say "any namespace except these", so the API server refuses the
+# onboarder's requests in system namespaces and on the reserved names.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: app-onboarder-reserved-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["", rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [namespaces, resourcequotas, limitranges, serviceaccounts, secrets, rolebindings]
+  matchConditions:
+    - name: is-onboarder
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:arc-runners:{{ arc_admin_runner.service_account }}'
+  variables:
+    - name: ns
+      expression: "request.kind.kind == 'Namespace' ? request.name : request.namespace"
+  validations:
+    - expression: >-
+        !(variables.ns in {{ reserved_namespaces | to_json }})
+      messageExpression: "'app-onboarder may not change namespace ' + variables.ns"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: app-onboarder-reserved-namespaces
+spec:
+  policyName: app-onboarder-reserved-namespaces
+  validationActions: [Deny]

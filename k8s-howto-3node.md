@@ -386,7 +386,11 @@ Developers deploy with GitHub Actions; their guide is [dev-howto-k8s.md](dev-how
 |---|---|
 | ARC controller | `arc-systems` (Helm release `arc`, chart 0.15.0) |
 | Runner scale set `k8s-deploy` | `arc-runners` (Helm release `k8s-deploy`); org `woodez`, runner group `k8s-deploy` |
-| GitHub App credentials | Secret `arc-runners/arc-github-app`, from the vault |
+| Runner scale set `k8s-deploy` for `apexkube-devops` | `arc-runners` (Helm release `k8s-deploy-apexkube-devops`); runner group `Default` (GitHub Free) |
+| Admin runner `k8s-admin` | `arc-runners` (Helm release `k8s-admin`); repo `apexkube-devops/platform-admin` only; pods run as ServiceAccount `app-onboarder` |
+| Onboarder permissions | ClusterRole `app-onboarder` + ValidatingAdmissionPolicy `app-onboarder-reserved-namespaces` (`templates/k8s/app-onboarder-rbac.yaml.j2`) |
+| GitHub App credentials | Secrets `arc-runners/arc-github-app` (woodez) and `arc-runners/arc-github-app-apexkube-devops`, from the vault |
+| Vault Secrets Operator | `vault-secrets-operator-system` (Helm release `vault-secrets-operator`), default VaultConnection to vault01; ClusterRole `vault-secrets-edit` (aggregated into `edit`) |
 | GHCR pull token | Secret `ghcr-pull` in each app namespace, from the vault |
 | Route permissions | ClusterRole `gateway-routes-edit` (aggregated into `edit`) |
 | Playbooks | `playbooks/k8s/65-cicd.yml`, `app-onboard.yml`, `app-offboard.yml` |
@@ -422,6 +426,34 @@ Developers deploy with GitHub Actions; their guide is [dev-howto-k8s.md](dev-how
    **Require approval for all outside collaborators**.
 6. **Install ARC:** `ansible-playbook playbooks/k8s/65-cicd.yml`. The run ends by
    showing the listener pod `Ready`, which proves the App credentials work.
+
+#### Adding the `apexkube-devops` org (POC repos)
+
+POC repos made from `apexkube-devops/poc-template` deploy with the same
+`runs-on: k8s-deploy`, from a second scale set registered to that org.
+
+1. **Let the App be installed on other accounts:** the App's settings → Advanced →
+   **Make public** (it only lets other accounts install it; it grants nothing by
+   itself). Then **Install App** → `apexkube-devops` → **All repositories**, and note the
+   Installation ID.
+2. **Admin runner permission:** a repo-level runner (for `platform-admin`) needs the App
+   to have Repository → **Administration: Read and write**. App permissions apply to
+   every installation, `woodez` included; if you'd rather not, make a second App just
+   for `platform-admin` and point `arc_admin_runner.secret` at its credentials.
+3. Add `vault_arc_github_app_installation_id_apexkube_devops` to the vault
+   (`ansible-vault edit inventory/group_vars/k8s_cluster/vault.yml`).
+4. Org settings in `apexkube-devops`: Actions → General → Fork pull request workflows →
+   **Require approval for all outside collaborators**; Actions → Runner groups →
+   Default → **Allow public repositories**; Packages → let members create public and
+   private packages.
+5. Create the empty private repo `apexkube-devops/platform-admin` (the admin runner
+   registers to it).
+6. Re-run `ansible-playbook playbooks/k8s/60-addons.yml` (Vault Secrets Operator) and
+   `playbooks/k8s/65-cicd.yml`, then `ansible-playbook playbooks/hashivault-config.yml`
+   (GitHub OIDC login `jwt-github`, role `platform-admin`, policy
+   `platform-admin-onboarder`).
+7. Store the GHCR pull token where the onboarding workflow reads it:
+   `vault kv put secret/platform/ghcr-pull username=<user> token=-`.
 
 ### Onboard / offboard an app
 

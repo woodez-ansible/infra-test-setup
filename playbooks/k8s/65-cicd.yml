@@ -1,6 +1,7 @@
 ---
-# CI/CD: GitHub Actions Runner Controller (ARC) with an org-level runner scale set,
-# plus the cluster-wide RBAC that app onboarding relies on.
+# CI/CD: GitHub Actions Runner Controller (ARC): a deploy runner scale set per org in
+# arc_orgs, the repo-level admin runner for onboarding, and the cluster-wide RBAC that
+# app onboarding relies on.
 - name: "Phase 6b: CI/CD runners (Actions Runner Controller)"
   hosts: k8s_control_plane
   become: true
@@ -18,37 +19,45 @@
           - vault_arc_github_app_installation_id is defined
           - vault_arc_github_app_private_key is defined
           - "'CHANGE_ME' not in (vault_arc_github_app_id ~ vault_arc_github_app_installation_id ~ vault_arc_github_app_private_key)"
+          - "arc_orgs | map(attribute='installation_id') | map('string') | select('search', 'CHANGE_ME') | list | length == 0"
         fail_msg: >-
           Fill in inventory/group_vars/k8s_cluster/vault.yml (see vault.yml.example) and
           encrypt it with ansible-vault before running this phase.
         quiet: true
 
   tasks:
-    # ---------- GitHub org runner group (from the control machine, via gh) ----------
-    - name: Look up runner group {{ arc_runner_group }}
+    # ---------- GitHub runner groups, one per org (from the control machine, via gh) ----------
+    # Orgs on GitHub Free only have the "Default" group: it is looked up, never created.
+    - name: Look up runner groups
       ansible.builtin.command: >-
-        gh api orgs/{{ github_org }}/actions/runner-groups
-        --jq '.runner_groups[] | select(.name=="{{ arc_runner_group }}") | [.id, .allows_public_repositories, .visibility] | @tsv'
-      register: runner_group
+        gh api orgs/{{ item.org }}/actions/runner-groups
+        --jq '.runner_groups[] | select(.name=="{{ item.runner_group }}") | [.id, .allows_public_repositories, .visibility] | @tsv'
+      loop: "{{ arc_orgs }}"
+      loop_control: { label: "{{ item.org }}/{{ item.runner_group }}" }
+      register: runner_groups
       changed_when: false
       delegate_to: localhost
       become: false
       vars: { ansible_python_interpreter: "{{ ansible_playbook_python }}" }
 
-    - name: Create runner group {{ arc_runner_group }} (all repos, public included)
+    - name: Create missing runner groups (all repos, public included)
       ansible.builtin.command: >-
-        gh api -X POST orgs/{{ github_org }}/actions/runner-groups
-        -f name={{ arc_runner_group }} -f visibility=all -F allows_public_repositories=true
-      when: runner_group.stdout == ''
+        gh api -X POST orgs/{{ item.item.org }}/actions/runner-groups
+        -f name={{ item.item.runner_group }} -f visibility=all -F allows_public_repositories=true
+      loop: "{{ runner_groups.results }}"
+      loop_control: { label: "{{ item.item.org }}/{{ item.item.runner_group }}" }
+      when: item.stdout == '' and item.item.runner_group != 'Default'
       delegate_to: localhost
       become: false
       vars: { ansible_python_interpreter: "{{ ansible_playbook_python }}" }
 
-    - name: Allow public repos on existing runner group {{ arc_runner_group }}
+    - name: Allow public repos on existing runner groups
       ansible.builtin.command: >-
-        gh api -X PATCH orgs/{{ github_org }}/actions/runner-groups/{{ runner_group.stdout.split('\t')[0] }}
+        gh api -X PATCH orgs/{{ item.item.org }}/actions/runner-groups/{{ item.stdout.split('\t')[0] }}
         -F allows_public_repositories=true
-      when: runner_group.stdout != '' and runner_group.stdout.split('\t')[1] != 'true'
+      loop: "{{ runner_groups.results }}"
+      loop_control: { label: "{{ item.item.org }}/{{ item.item.runner_group }}" }
+      when: item.stdout != '' and item.stdout.split('\t')[1] != 'true'
       delegate_to: localhost
       become: false
       vars: { ansible_python_interpreter: "{{ ansible_playbook_python }}" }
@@ -89,61 +98,84 @@
           metadata:
             name: arc-runners
 
-    - name: Store GitHub App credentials for ARC
+    - name: Store GitHub App credentials for ARC (one Secret per installation)
       kubernetes.core.k8s:
         apply: true
         definition:
           apiVersion: v1
           kind: Secret
           metadata:
-            name: arc-github-app
+            name: "{{ item.secret }}"
             namespace: arc-runners
           type: Opaque
           stringData:
             github_app_id: "{{ arc_github_app_id | string }}"
-            github_app_installation_id: "{{ arc_github_app_installation_id | string }}"
+            github_app_installation_id: "{{ item.installation_id | string }}"
             github_app_private_key: "{{ arc_github_app_private_key }}"
+      loop: "{{ arc_orgs }}"
+      loop_control: { label: "{{ item.secret }}" }
       no_log: true
 
-    - name: Install runner scale set {{ arc_runner_set_name }}
+    - name: Install a deploy runner scale set per org (all named {{ arc_runner_set_name }})
       kubernetes.core.helm:
-        name: "{{ arc_runner_set_name }}"
+        name: "{{ item.release }}"
         chart_ref: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
         chart_version: "{{ arc_chart_version }}"
         release_namespace: arc-runners
         values: "{{ lookup('template', repo_templates ~ '/k8s/arc-runner-values.yaml.j2') | from_yaml }}"
         wait: true
         wait_timeout: 5m
+      loop: "{{ arc_orgs }}"
+      loop_control: { label: "{{ item.org }} -> {{ item.release }}" }
+      vars:
+        arc_cfg_url: "https://github.com/{{ item.org }}"
+        arc_cfg_secret: "{{ item.secret }}"
+        arc_set_name: "{{ arc_runner_set_name }}"
+        arc_group: "{{ item.runner_group }}"
+
+    # ---------- Admin runner for onboard-app / offboard-app ----------
+    - name: Create the app-onboarder identity (ServiceAccount, scoped ClusterRole, admission policy)
+      kubernetes.core.k8s:
+        apply: true
+        definition: "{{ lookup('template', repo_templates ~ '/k8s/app-onboarder-rbac.yaml.j2') | from_yaml_all | list }}"
+
+    - name: Install the admin runner scale set for {{ arc_admin_runner.repo }}
+      kubernetes.core.helm:
+        name: "{{ arc_admin_runner.release }}"
+        chart_ref: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
+        chart_version: "{{ arc_chart_version }}"
+        release_namespace: arc-runners
+        values: "{{ lookup('template', repo_templates ~ '/k8s/arc-runner-values.yaml.j2') | from_yaml }}"
+        wait: true
+        wait_timeout: 5m
+      vars:
+        arc_cfg_url: "https://github.com/{{ arc_admin_runner.repo }}"
+        arc_cfg_secret: "{{ arc_admin_runner.secret }}"
+        arc_set_name: "{{ arc_admin_runner.release }}"
+        arc_max: "{{ arc_admin_runner.max_runners }}"
+        arc_sa: "{{ arc_admin_runner.service_account }}"
 
     # ---------- Checks ----------
-    - name: Wait for the runner scale set listener (proves GitHub App auth works)
+    - name: Wait for each runner scale set listener (proves GitHub App auth works)
       kubernetes.core.k8s_info:
         kind: Pod
         namespace: arc-systems
         label_selectors:
-          - actions.github.com/scale-set-name={{ arc_runner_set_name }}
-      register: arc_listener
+          - actions.github.com/scale-set-name={{ item }}
+      loop: "{{ arc_orgs | map(attribute='release') | list + [arc_admin_runner.release] }}"
+      register: arc_listeners
       # The listener pod only appears once the controller has authenticated to GitHub,
       # so poll for it (k8s_info's wait returns immediately when nothing matches yet).
       until: >-
-        arc_listener.resources | length > 0 and
-        (arc_listener.resources[0].status.containerStatuses | default([]) | selectattr('ready') | list | length) > 0
+        arc_listeners.resources | default([]) | length > 0 and
+        (arc_listeners.resources[0].status.containerStatuses | default([]) | selectattr('ready') | list | length) > 0
       retries: 30
       delay: 10
-
-    - name: Confirm GitHub sees the scale set
-      ansible.builtin.command: >-
-        gh api orgs/{{ github_org }}/actions/runner-groups
-        --jq '.runner_groups[] | select(.name=="{{ arc_runner_group }}") | .id'
-      register: rg_id
-      changed_when: false
-      delegate_to: localhost
-      become: false
-      vars: { ansible_python_interpreter: "{{ ansible_playbook_python }}" }
 
     - name: Report
       ansible.builtin.debug:
         msg:
-          - "Listener: {{ arc_listener.resources[0].metadata.name }} on {{ arc_listener.resources[0].spec.nodeName }}"
-          - "Workflows can now use: runs-on: {{ arc_runner_set_name }}  (runner group '{{ arc_runner_group }}', id {{ rg_id.stdout }})"
-          - "Next: onboard an app with playbooks/k8s/app-onboard.yml -e app=<name> -e repo={{ github_org }}/<repo>"
+          - "Listeners ready: {{ arc_listeners.results | map(attribute='item') | join(', ') }}"
+          - "Workflows in {{ arc_orgs | map(attribute='org') | join(' and ') }} can use: runs-on: {{ arc_runner_set_name }}"
+          - "{{ arc_admin_runner.repo }} can use: runs-on: {{ arc_admin_runner.release }}"
+          - "Next: onboard an app with the onboard-app workflow (apexkube-devops) or playbooks/k8s/app-onboard.yml -e app=<name> -e repo={{ github_org }}/<repo>"

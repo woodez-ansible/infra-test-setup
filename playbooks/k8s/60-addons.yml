@@ -1,5 +1,5 @@
 ---
-- name: "Phase 6: add-ons (Helm, MetalLB, Envoy Gateway, local-path)"
+- name: "Phase 6: add-ons (Helm, MetalLB, Envoy Gateway, local-path, Vault Secrets Operator)"
   hosts: k8s_control_plane
   become: true
   module_defaults:
@@ -130,6 +130,71 @@
             annotations:
               storageclass.kubernetes.io/is-default-class: "true"
 
+    # ---------- Vault Secrets Operator ----------
+    # Copies secret/k8s/<ns>/* from vault01 into Kubernetes Secrets. Each app opts in
+    # with a VaultAuth + VaultStaticSecret in its own namespace (poc-template's
+    # vault-secret component); the Vault role and policy per namespace come from
+    # onboarding.
+    - name: Create {{ vso_namespace }} namespace
+      kubernetes.core.k8s:
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ vso_namespace }}"
+            labels:
+              pod-security.kubernetes.io/enforce: baseline
+
+    - name: Store vault01's CA for the operator's default VaultConnection
+      kubernetes.core.k8s:
+        apply: true
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: vault-ca
+            namespace: "{{ vso_namespace }}"
+          type: Opaque
+          stringData:
+            ca.crt: "{{ lookup('file', inventory_dir ~ '/../files/hashivault/ca.crt') }}"
+
+    - name: Add HashiCorp chart repo
+      kubernetes.core.helm_repository:
+        name: hashicorp
+        repo_url: https://helm.releases.hashicorp.com
+
+    - name: Install Vault Secrets Operator {{ vso_chart_version }}
+      kubernetes.core.helm:
+        name: vault-secrets-operator
+        chart_ref: hashicorp/vault-secrets-operator
+        chart_version: "{{ vso_chart_version }}"
+        release_namespace: "{{ vso_namespace }}"
+        update_repo_cache: true
+        values:
+          defaultVaultConnection:
+            enabled: true
+            address: "{{ vso_vault_addr }}"
+            caCertSecret: vault-ca
+            skipTLSVerify: false
+        wait: true
+        wait_timeout: 10m
+
+    - name: Let the built-in edit/admin roles manage VaultAuth and VaultStaticSecret
+      kubernetes.core.k8s:
+        apply: true
+        definition:
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: vault-secrets-edit
+            labels:
+              rbac.authorization.k8s.io/aggregate-to-edit: "true"
+              rbac.authorization.k8s.io/aggregate-to-admin: "true"
+          rules:
+            - apiGroups: [secrets.hashicorp.com]
+              resources: [vaultauths, vaultstaticsecrets]
+              verbs: [get, list, watch, create, update, patch, delete]
+
     # ---------- Checks ----------
     - name: Wait for add-on deployments
       kubernetes.core.k8s_info:
@@ -145,6 +210,7 @@
         - { ns: metallb-system, name: metallb-controller }
         - { ns: envoy-gateway-system, name: envoy-gateway }
         - { ns: local-path-storage, name: local-path-provisioner }
+        - { ns: "{{ vso_namespace }}", name: vault-secrets-operator-controller-manager }
 
     - name: Wait for the public Gateway to be Programmed
       kubernetes.core.k8s_info:

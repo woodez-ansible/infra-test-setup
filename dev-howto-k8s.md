@@ -24,11 +24,19 @@ git push (main)
 - **Each image is tagged with the commit it was built from**, e.g. `ghcr.io/woodez/myapp:3f9c2a1b7d4e`.
   You always know what's running, and you roll back by redeploying an older commit.
 
+> **POCs in `apexkube-devops`:** start from
+> [`apexkube-devops/poc-template`](https://github.com/apexkube-devops/poc-template) instead
+> of copying the files below. It uses the shared workflows in `apexkube-devops/poc-platform`
+> (Kustomize, not `sed` placeholders), and onboarding is the **onboard-app** workflow in
+> `apexkube-devops/platform-admin` rather than this playbook. App secrets come from Vault
+> through the Vault Secrets Operator. The rest of this guide (container rules, limits,
+> troubleshooting) applies unchanged.
+
 ## 1. Ask an admin to onboard your app
 
 Send them:
 
-- **the repo**, e.g. `woodez/myapp`. It must be in the `woodez` org.
+- **the repo**, e.g. `woodez/myapp`. It must be in an org that has a deploy runner: `woodez` or `apexkube-devops` (`arc_orgs` in the cluster's vars).
 - **the app name**: lowercase letters, digits and `-`, at most 32 characters, e.g.
   `myapp`. It becomes the namespace name and the hostname `myapp.apexkube.xyz`.
 
