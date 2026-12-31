@@ -6,7 +6,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ arc_admin_runner.service_account }}
-  namespace: arc-runners
+  namespace: {{ arc_admin_runner.namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -43,7 +43,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ arc_admin_runner.service_account }}
-    namespace: arc-runners
+    namespace: {{ arc_admin_runner.namespace }}
 ---
 # RBAC can't say "any namespace except these", so the API server refuses the
 # onboarder's requests in system namespaces and on the reserved names.
@@ -62,7 +62,7 @@ spec:
   matchConditions:
     - name: is-onboarder
       expression: >-
-        request.userInfo.username == 'system:serviceaccount:arc-runners:{{ arc_admin_runner.service_account }}'
+        request.userInfo.username == 'system:serviceaccount:{{ arc_admin_runner.namespace }}:{{ arc_admin_runner.service_account }}'
   variables:
     - name: ns
       expression: "request.kind.kind == 'Namespace' ? request.name : request.namespace"

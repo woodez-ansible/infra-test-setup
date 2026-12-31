@@ -52,15 +52,19 @@ app_domain: apexkube.xyz                 # apps get http://<app>.apexkube.xyz vi
 
 # Deploy runners: one ARC scale set per GitHub org, all named k8s-deploy, so every
 # org's workflows use runs-on: k8s-deploy. All use the same ARC GitHub App
-# (arc_github_app_id / _private_key), installed once per org.
+# (arc_github_app_id / _private_key), installed once per org. Each set needs its own
+# namespace: the chart names its ServiceAccount and Roles after the scale set name,
+# so two k8s-deploy sets in one namespace collide.
 arc_orgs:
   - org: "{{ github_org }}"                       # woodez: the original set, unchanged
-    release: "{{ arc_runner_set_name }}"           # Helm release name in arc-runners
+    release: "{{ arc_runner_set_name }}"           # Helm release name
+    namespace: arc-runners
     secret: arc-github-app
     runner_group: "{{ arc_runner_group }}"
     installation_id: "{{ arc_github_app_installation_id }}"
   - org: apexkube-devops                          # POC repos (poc-template); GitHub Free
     release: k8s-deploy-apexkube-devops
+    namespace: arc-runners-apexkube-devops
     secret: arc-github-app-apexkube-devops
     runner_group: Default                         # Free has no custom runner groups
     installation_id: "{{ arc_github_app_installation_id_apexkube_devops }}"
@@ -71,6 +75,7 @@ arc_orgs:
 arc_admin_runner:
   repo: apexkube-devops/platform-admin
   release: k8s-admin                              # workflows use: runs-on: k8s-admin
+  namespace: arc-runners                          # with its app-onboarder ServiceAccount
   secret: arc-github-app-apexkube-devops          # same installation as the org's deploy set
   service_account: app-onboarder
   max_runners: 1
@@ -79,6 +84,7 @@ arc_admin_runner:
 reserved_namespaces: [default, kube-system, kube-public, kube-node-lease, calico-system,
                       calico-apiserver, tigera-operator, metallb-system, envoy-gateway-system,
                       gateway, local-path-storage, arc-systems, arc-runners,
+                      arc-runners-apexkube-devops,
                       vault-secrets-operator-system]
 
 # ---------- Vault Secrets Operator (syncs secret/k8s/<ns>/* into Kubernetes Secrets) ----------

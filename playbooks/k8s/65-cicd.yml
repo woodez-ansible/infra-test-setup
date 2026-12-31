@@ -90,15 +90,21 @@
         wait: true
         wait_timeout: 5m
 
-    - name: Create arc-runners namespace
+    # Each org's k8s-deploy set gets its own namespace: the chart names its
+    # ServiceAccount and Roles after the scale set name, so two sets called
+    # k8s-deploy can't share one.
+    - name: Create the runner namespaces
       kubernetes.core.k8s:
         definition:
           apiVersion: v1
           kind: Namespace
           metadata:
-            name: arc-runners
+            name: "{{ item }}"
+      loop: "{{ (arc_orgs | map(attribute='namespace') | list + [arc_admin_runner.namespace]) | unique }}"
 
-    - name: Store GitHub App credentials for ARC (one Secret per installation)
+    # One Secret per installation, in each namespace whose runner set uses it (the
+    # admin runner shares the apexkube-devops installation from another namespace).
+    - name: Store GitHub App credentials for ARC
       kubernetes.core.k8s:
         apply: true
         definition:
@@ -106,14 +112,18 @@
           kind: Secret
           metadata:
             name: "{{ item.secret }}"
-            namespace: arc-runners
+            namespace: "{{ item.namespace }}"
           type: Opaque
           stringData:
             github_app_id: "{{ arc_github_app_id | string }}"
             github_app_installation_id: "{{ item.installation_id | string }}"
             github_app_private_key: "{{ arc_github_app_private_key }}"
-      loop: "{{ arc_orgs }}"
-      loop_control: { label: "{{ item.secret }}" }
+      loop: "{{ arc_orgs + [admin_secret] }}"
+      loop_control: { label: "{{ item.namespace }}/{{ item.secret }}" }
+      vars:
+        admin_secret: >-
+          {{ arc_orgs | selectattr('secret', 'equalto', arc_admin_runner.secret) | first
+             | combine({'namespace': arc_admin_runner.namespace}) }}
       no_log: true
 
     - name: Install a deploy runner scale set per org (all named {{ arc_runner_set_name }})
@@ -121,12 +131,12 @@
         name: "{{ item.release }}"
         chart_ref: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
         chart_version: "{{ arc_chart_version }}"
-        release_namespace: arc-runners
+        release_namespace: "{{ item.namespace }}"
         values: "{{ lookup('template', repo_templates ~ '/k8s/arc-runner-values.yaml.j2') | from_yaml }}"
         wait: true
         wait_timeout: 5m
       loop: "{{ arc_orgs }}"
-      loop_control: { label: "{{ item.org }} -> {{ item.release }}" }
+      loop_control: { label: "{{ item.org }} -> {{ item.namespace }}/{{ item.release }}" }
       vars:
         arc_cfg_url: "https://github.com/{{ item.org }}"
         arc_cfg_secret: "{{ item.secret }}"
@@ -144,7 +154,7 @@
         name: "{{ arc_admin_runner.release }}"
         chart_ref: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
         chart_version: "{{ arc_chart_version }}"
-        release_namespace: arc-runners
+        release_namespace: "{{ arc_admin_runner.namespace }}"
         values: "{{ lookup('template', repo_templates ~ '/k8s/arc-runner-values.yaml.j2') | from_yaml }}"
         wait: true
         wait_timeout: 5m
@@ -161,8 +171,13 @@
         kind: Pod
         namespace: arc-systems
         label_selectors:
-          - actions.github.com/scale-set-name={{ item }}
-      loop: "{{ arc_orgs | map(attribute='release') | list + [arc_admin_runner.release] }}"
+          # The deploy sets share a name, so match on name and namespace.
+          - actions.github.com/scale-set-name={{ item.set_name | default(arc_runner_set_name) }}
+          - actions.github.com/scale-set-namespace={{ item.namespace }}
+      loop: >-
+        {{ arc_orgs + [{'release': arc_admin_runner.release, 'namespace': arc_admin_runner.namespace,
+                        'set_name': arc_admin_runner.release}] }}
+      loop_control: { label: "{{ item.namespace }}/{{ item.release }}" }
       register: arc_listeners
       # The listener pod only appears once the controller has authenticated to GitHub,
       # so poll for it (k8s_info's wait returns immediately when nothing matches yet).
@@ -175,7 +190,7 @@
     - name: Report
       ansible.builtin.debug:
         msg:
-          - "Listeners ready: {{ arc_listeners.results | map(attribute='item') | join(', ') }}"
+          - "Listeners ready: {{ arc_listeners.results | map(attribute='item.release') | join(', ') }}"
           - "Workflows in {{ arc_orgs | map(attribute='org') | join(' and ') }} can use: runs-on: {{ arc_runner_set_name }}"
           - "{{ arc_admin_runner.repo }} can use: runs-on: {{ arc_admin_runner.release }}"
           - "Next: onboard an app with the onboard-app workflow (apexkube-devops) or playbooks/k8s/app-onboard.yml -e app=<name> -e repo={{ github_org }}/<repo>"
