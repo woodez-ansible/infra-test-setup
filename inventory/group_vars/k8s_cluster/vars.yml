@@ -5,6 +5,7 @@ k8s_minor: "{{ k8s_version.split('.')[:2] | join('.') }}"
 k8s_pause_version: "3.10.2"          # kubeadm v1.37.1 default
 calico_version: v3.33.0              # tested with k8s 1.35-1.37
 metallb_chart_version: "0.16.1"
+cert_manager_chart_version: v1.21.4   # pinned 2027-01-02 (v1.22.0 is two weeks old)
 envoy_gateway_version: v1.9.2        # officially tested with k8s up to 1.36
 local_path_version: v0.0.37
 helm_version: v4.3.0
@@ -17,7 +18,12 @@ k8s_api_ip: "{{ hostvars[groups['k8s_control_plane'][0]].ansible_host }}"
 k8s_lan_cidr: 192.168.2.0/24
 k8s_pod_cidr: 10.244.0.0/16
 k8s_service_cidr: 10.96.0.0/12
-metallb_pool: 192.168.2.240-192.168.2.250
+# MetalLB: .240 and .241 are kept for the two Gateways (requested by address only), so
+# no other Service can take them. The router forwards 80/443 to .241.
+metallb_pool: 192.168.2.242-192.168.2.250          # handed out automatically
+metallb_gateway_pool: 192.168.2.240-192.168.2.241  # only by explicit request
+lab_gateway_ip: 192.168.2.240        # Gateway "public": lab apps, home network only; never forward to it
+internet_gateway_ip: 192.168.2.241   # Gateway "internet": public apps over HTTPS; the router forwards here
 
 # ---------- Time (same as db01) ----------
 system_timezone: America/Toronto
@@ -84,8 +90,15 @@ arc_admin_runner:
 reserved_namespaces: [default, kube-system, kube-public, kube-node-lease, calico-system,
                       calico-apiserver, tigera-operator, metallb-system, envoy-gateway-system,
                       gateway, local-path-storage, arc-systems, arc-runners,
-                      arc-runners-apexkube-devops,
+                      arc-runners-apexkube-devops, cert-manager,
                       vault-secrets-operator-system]
+
+# ---------- Public apps: Gateway "internet" + cert-manager (Let's Encrypt, HTTP-01) ----------
+# onboard-app (apexkube-devops/platform-admin) adds one HTTPS listener per public app
+# to Gateway "internet"; each listener admits only that app's namespace.
+public_domain: apexkube.xyz
+internet_gateway_issuer: letsencrypt-staging   # switch to letsencrypt-prod once the trial passes
+letsencrypt_email: ""                          # optional; Let's Encrypt sends expiry notices here
 
 # ---------- Vault Secrets Operator (syncs secret/k8s/<ns>/* into Kubernetes Secrets) ----------
 vso_chart_version: "1.6.2"

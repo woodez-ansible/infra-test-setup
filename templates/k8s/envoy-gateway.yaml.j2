@@ -1,4 +1,8 @@
 # {{ ansible_managed }}
+# The lab Gateway: every POC and woodez app at <app>.lab.{{ public_domain }} and
+# <app>.{{ app_domain }}. Home network only: the router must never forward to it,
+# because it answers for any hostname. Public apps use Gateway "internet"
+# (internet-gateway.yaml.j2).
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
@@ -11,6 +15,20 @@ kind: Namespace
 metadata:
   name: gateway
 ---
+# Pins the lab Gateway's address so a restart can't move it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: lab
+  namespace: gateway
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        annotations:
+          metallb.io/loadBalancerIPs: "{{ lab_gateway_ip }}"
+---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
@@ -18,6 +36,11 @@ metadata:
   namespace: gateway
 spec:
   gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: lab
   listeners:
     - name: http
       protocol: HTTP

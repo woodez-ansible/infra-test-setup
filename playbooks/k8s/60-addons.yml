@@ -1,5 +1,5 @@
 ---
-- name: "Phase 6: add-ons (Helm, MetalLB, Envoy Gateway, local-path, Vault Secrets Operator)"
+- name: "Phase 6: add-ons (Helm, MetalLB, Envoy Gateway, cert-manager, local-path, Vault Secrets Operator)"
   hosts: k8s_control_plane
   become: true
   module_defaults:
@@ -12,6 +12,19 @@
     manifest_dir: /opt/k8s-manifests
 
   tasks:
+    - name: Check the Gateway addresses are distinct and inside the gateway pool
+      ansible.builtin.assert:
+        that:
+          - lab_gateway_ip != internet_gateway_ip
+          - lab_gateway_ip in metallb_gateway_pool_ips
+          - internet_gateway_ip in metallb_gateway_pool_ips
+          - not (internet_gateway_ip in metallb_pool_ips)
+        fail_msg: "lab_gateway_ip and internet_gateway_ip must differ and sit in metallb_gateway_pool, outside metallb_pool"
+        quiet: true
+      vars:
+        metallb_gateway_pool_ips: "{{ range(metallb_gateway_pool.split('-')[0].split('.')[-1] | int, metallb_gateway_pool.split('-')[1].split('.')[-1] | int + 1) | map('string') | map('regex_replace', '^', metallb_gateway_pool.split('-')[0].rsplit('.', 1)[0] ~ '.') | list }}"
+        metallb_pool_ips: "{{ range(metallb_pool.split('-')[0].split('.')[-1] | int, metallb_pool.split('-')[1].split('.')[-1] | int + 1) | map('string') | map('regex_replace', '^', metallb_pool.split('-')[0].rsplit('.', 1)[0] ~ '.') | list }}"
+
     # ---------- Helm ----------
     - name: Check installed Helm version
       ansible.builtin.command: helm version --short
@@ -76,16 +89,6 @@
         wait: true
         wait_timeout: 10m
 
-    - name: Configure MetalLB address pool {{ metallb_pool }}
-      kubernetes.core.k8s:
-        definition: "{{ lookup('template', repo_templates ~ '/k8s/metallb-pool.yaml.j2') | from_yaml_all | list }}"
-        apply: true
-      register: metallb_pool_result
-      # The admission webhook can lag a few seconds behind the controller becoming Ready
-      until: metallb_pool_result is succeeded
-      retries: 10
-      delay: 6
-
     # ---------- Envoy Gateway ----------
     - name: Install Envoy Gateway {{ envoy_gateway_version }} (includes Gateway API CRDs)
       kubernetes.core.helm:
@@ -97,10 +100,67 @@
         wait: true
         wait_timeout: 10m
 
-    - name: Create GatewayClass and shared Gateway
+    - name: Create GatewayClass and the lab Gateway (pinned to {{ lab_gateway_ip }})
       kubernetes.core.k8s:
         definition: "{{ lookup('template', repo_templates ~ '/k8s/envoy-gateway.yaml.j2') | from_yaml_all | list }}"
         apply: true
+
+    # ---------- cert-manager (HTTPS certificates for Gateway "internet") ----------
+    - name: Add Jetstack chart repo
+      kubernetes.core.helm_repository:
+        name: jetstack
+        repo_url: https://charts.jetstack.io
+
+    - name: Install cert-manager {{ cert_manager_chart_version }} (with Gateway API support)
+      kubernetes.core.helm:
+        name: cert-manager
+        chart_ref: jetstack/cert-manager
+        chart_version: "{{ cert_manager_chart_version }}"
+        release_namespace: cert-manager
+        create_namespace: true
+        update_repo_cache: true
+        values:
+          crds:
+            enabled: true
+            keep: true
+          # Delete a certificate's Secret with it, so offboard-app leaves nothing behind
+          enableCertificateOwnerRef: true
+          config:
+            apiVersion: controller.config.cert-manager.io/v1alpha1
+            kind: ControllerConfiguration
+            enableGatewayAPI: true
+        wait: true
+        wait_timeout: 10m
+
+    - name: Create Let's Encrypt issuers (staging and production)
+      kubernetes.core.k8s:
+        definition: "{{ lookup('template', repo_templates ~ '/k8s/cert-manager-issuers.yaml.j2') | from_yaml_all | list }}"
+        apply: true
+      register: issuers_result
+      # cert-manager's webhook can lag a few seconds behind its Deployment being Ready
+      until: issuers_result is succeeded
+      retries: 10
+      delay: 6
+
+    - name: Create Gateway "internet" (pinned to {{ internet_gateway_ip }}; keeps onboard-app's listeners)
+      kubernetes.core.k8s:
+        definition: "{{ lookup('template', repo_templates ~ '/k8s/internet-gateway.yaml.j2') | from_yaml_all | list }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: ansible
+          force_conflicts: false
+
+    # After the Gateways ask for their addresses, so narrowing lan-pool can't move them.
+    - name: Configure MetalLB pools (auto {{ metallb_pool }}, gateways {{ metallb_gateway_pool }})
+      kubernetes.core.k8s:
+        definition: "{{ lookup('template', repo_templates ~ '/k8s/metallb-pool.yaml.j2') | from_yaml_all | list }}"
+        apply: true
+      register: metallb_pool_result
+      # The admission webhook can lag a few seconds behind the controller becoming Ready
+      until: metallb_pool_result is succeeded
+      retries: 10
+      delay: 6
 
     # ---------- local-path-provisioner ----------
     - name: Create manifest directory
@@ -211,20 +271,30 @@
         - { ns: envoy-gateway-system, name: envoy-gateway }
         - { ns: local-path-storage, name: local-path-provisioner }
         - { ns: "{{ vso_namespace }}", name: vault-secrets-operator-controller-manager }
+        - { ns: cert-manager, name: cert-manager }
+        - { ns: cert-manager, name: cert-manager-webhook }
 
-    - name: Wait for the public Gateway to be Programmed
+    - name: Wait for both Gateways to be Programmed
       kubernetes.core.k8s_info:
         api_version: gateway.networking.k8s.io/v1
         kind: Gateway
-        name: public
+        name: "{{ item.name }}"
         namespace: gateway
         wait: true
         wait_condition:
           type: Programmed
           status: "True"
         wait_timeout: 300
-      register: gw
+      loop:
+        - { name: public, ip: "{{ lab_gateway_ip }}" }
+        - { name: internet, ip: "{{ internet_gateway_ip }}" }
+      register: gws
 
-    - name: Report Gateway address
-      ansible.builtin.debug:
-        msg: "Gateway 'public' address: {{ gw.resources[0].status.addresses | map(attribute='value') | join(', ') }}"
+    - name: Check each Gateway has its pinned address
+      ansible.builtin.assert:
+        that: item.item.ip in (item.resources[0].status.addresses | map(attribute='value') | list)
+        fail_msg: "Gateway {{ item.item.name }} has {{ item.resources[0].status.addresses | map(attribute='value') | join(', ') }}, expected {{ item.item.ip }}"
+        success_msg: "Gateway {{ item.item.name }}: {{ item.item.ip }}"
+      loop: "{{ gws.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"

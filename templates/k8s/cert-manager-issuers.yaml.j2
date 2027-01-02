@@ -1,0 +1,31 @@
+# {{ ansible_managed }}
+# Let's Encrypt issuers for Gateway "internet". Staging certificates aren't trusted by
+# browsers but have generous rate limits: use them until the trial passes, then set
+# internet_gateway_issuer to letsencrypt-prod. HTTP-01 checks come in on the Gateway's
+# port-80 listener, so no registrar API is needed (and no wildcard certificates).
+{% for issuer in [
+  {'name': 'letsencrypt-staging', 'server': 'https://acme-staging-v02.api.letsencrypt.org/directory'},
+  {'name': 'letsencrypt-prod', 'server': 'https://acme-v02.api.letsencrypt.org/directory'},
+] %}
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: {{ issuer.name }}
+spec:
+  acme:
+    server: {{ issuer.server }}
+{% if letsencrypt_email %}
+    email: "{{ letsencrypt_email }}"
+{% endif %}
+    privateKeySecretRef:
+      name: {{ issuer.name }}-account
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - name: internet
+                namespace: gateway
+                kind: Gateway
+                sectionName: http
+{% endfor %}
