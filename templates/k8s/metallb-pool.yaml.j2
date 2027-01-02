@@ -1,4 +1,8 @@
 # {{ ansible_managed }}
+# lan-pool: handed out to any LoadBalancer Service.
+# gateway-pool: the two Gateways' fixed addresses, given only to a Service that asks for
+# one by address (metallb.io/loadBalancerIPs), so nothing else can take .241, where the
+# router sends internet traffic.
 apiVersion: metallb.io/v1beta1
 kind: IPAddressPool
 metadata:
@@ -9,6 +13,16 @@ spec:
     - {{ metallb_pool }}
 ---
 apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: gateway-pool
+  namespace: metallb-system
+spec:
+  autoAssign: false
+  addresses:
+    - {{ metallb_gateway_pool }}
+---
+apiVersion: metallb.io/v1beta1
 kind: L2Advertisement
 metadata:
   name: lan-pool
@@ -16,3 +30,4 @@ metadata:
 spec:
   ipAddressPools:
     - lan-pool
+    - gateway-pool

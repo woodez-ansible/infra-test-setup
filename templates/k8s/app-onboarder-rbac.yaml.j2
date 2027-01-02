@@ -78,3 +78,100 @@ metadata:
 spec:
   policyName: app-onboarder-reserved-namespaces
   validationActions: [Deny]
+---
+# Public apps: onboard-app adds and removes per-app HTTPS listeners on Gateway
+# "internet" (server-side apply, one field manager per app) and reads the
+# certificates cert-manager makes for them. Only that Gateway, in namespace gateway.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: app-onboarder-internet-gateway
+  namespace: gateway
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways]
+    resourceNames: [internet]
+    verbs: [get, patch]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: app-onboarder-internet-gateway
+  namespace: gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: app-onboarder-internet-gateway
+subjects:
+  - kind: ServiceAccount
+    name: {{ arc_admin_runner.service_account }}
+    namespace: {{ arc_admin_runner.namespace }}
+---
+# What the onboarder may put on Gateway "internet": only listeners named
+# https-<app>, HTTPS on 443, one hostname under {{ public_domain }} (not a lab name,
+# not a wildcard), certificate Secret tls-<app>, admitting only namespace <app>,
+# which must not be a reserved one. Everything else on the Gateway stays as it was.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: app-onboarder-internet-gateway
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [gateways]
+  matchConditions:
+    - name: is-onboarder
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:{{ arc_admin_runner.namespace }}:{{ arc_admin_runner.service_account }}'
+  variables:
+    - name: appListeners
+      expression: "object.spec.listeners.filter(l, l.name != 'http')"
+  validations:
+    - expression: "request.operation == 'UPDATE' && request.namespace == 'gateway' && request.name == 'internet'"
+      message: app-onboarder may only update Gateway internet
+    - expression: >-
+        object.spec.gatewayClassName == oldObject.spec.gatewayClassName &&
+        has(object.spec.infrastructure) == has(oldObject.spec.infrastructure) &&
+        (!has(object.spec.infrastructure) || object.spec.infrastructure == oldObject.spec.infrastructure) &&
+        has(object.spec.addresses) == has(oldObject.spec.addresses) &&
+        (!has(object.spec.addresses) || object.spec.addresses == oldObject.spec.addresses) &&
+        has(object.metadata.annotations) == has(oldObject.metadata.annotations) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations == oldObject.metadata.annotations)
+      message: app-onboarder may only change the Gateway's per-app listeners
+    - expression: >-
+        object.spec.listeners.filter(l, l.name == 'http') == oldObject.spec.listeners.filter(l, l.name == 'http')
+      message: app-onboarder may not change the http listener
+    - expression: >-
+        variables.appListeners.all(l,
+          l.name.startsWith('https-') && size(l.name) > 6 &&
+          !(l.name.substring(6) in {{ reserved_namespaces | to_json }}) &&
+          l.protocol == 'HTTPS' && l.port == 443 &&
+          has(l.hostname) && !l.hostname.startsWith('*') &&
+          l.hostname.endsWith('.{{ public_domain }}') && !l.hostname.endsWith('.lab.{{ public_domain }}') &&
+          has(l.tls) && (!has(l.tls.mode) || l.tls.mode == 'Terminate') &&
+          has(l.tls.certificateRefs) && size(l.tls.certificateRefs) == 1 &&
+          l.tls.certificateRefs[0].name == 'tls-' + l.name.substring(6) &&
+          !has(l.tls.certificateRefs[0].namespace) &&
+          has(l.allowedRoutes) && has(l.allowedRoutes.namespaces) &&
+          l.allowedRoutes.namespaces.from == 'Selector' &&
+          has(l.allowedRoutes.namespaces.selector) &&
+          !has(l.allowedRoutes.namespaces.selector.matchExpressions) &&
+          l.allowedRoutes.namespaces.selector.matchLabels == {'kubernetes.io/metadata.name': l.name.substring(6)})
+      message: >-
+        each app listener must be https-<app>: HTTPS on 443, one hostname under {{ public_domain }}
+        (not a lab or wildcard name), certificate Secret tls-<app>, admitting only namespace <app>
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: app-onboarder-internet-gateway
+spec:
+  policyName: app-onboarder-internet-gateway
+  validationActions: [Deny]

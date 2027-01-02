@@ -1,0 +1,66 @@
+# {{ ansible_managed }}
+# Gateway "internet": the only Gateway the router forwards to ({{ internet_gateway_ip }}).
+# It serves public apps over HTTPS and nothing else:
+# - listener "http" (port 80) only redirects to HTTPS and answers Let's Encrypt's
+#   HTTP-01 checks; it takes routes from this namespace alone.
+# - onboard-app adds one HTTPS listener per public app ("https-<app>", hostname under
+#   {{ public_domain }}, certificate Secret "tls-<app>"), admitting only that app's
+#   namespace. A request for any other name, lab names included, finds no listener.
+# Applied server-side with field manager "ansible", so a re-run leaves onboard-app's
+# listeners alone. cert-manager reads the issuer annotation and fetches each
+# listener's certificate.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: internet
+  namespace: gateway
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        # Keep the client's real address (for logs and any future allow/deny rules).
+        externalTrafficPolicy: Local
+        annotations:
+          metallb.io/loadBalancerIPs: "{{ internet_gateway_ip }}"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: internet
+  namespace: gateway
+  annotations:
+    cert-manager.io/cluster-issuer: "{{ internet_gateway_issuer }}"
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: internet
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# Plain HTTP on any name gets a redirect to HTTPS. Let's Encrypt's check routes
+# (exact /.well-known/acme-challenge/<token> paths, made by cert-manager in this
+# namespace) are more specific, so they win.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: gateway
+spec:
+  parentRefs:
+    - name: internet
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

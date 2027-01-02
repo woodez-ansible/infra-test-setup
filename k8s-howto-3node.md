@@ -218,11 +218,13 @@ spec:
 ```
 
 ```bash
-kubectl -n hello get svc hello-lb       # EXTERNAL-IP from 192.168.2.241-250
+kubectl -n hello get svc hello-lb       # EXTERNAL-IP from 192.168.2.242-250
 ```
 
 To pin a specific address, add the annotation `metallb.io/loadBalancerIPs:
-192.168.2.245`. The pool has 11 addresses, and the Gateway already uses `.240`.
+192.168.2.245`. Services get addresses from `.242` to `.250`. `.240` (lab Gateway) and
+`.241` (Gateway "internet", where the router forwards 80/443) are kept for the Gateways
+and can't be taken.
 
 ### Example: persistent storage
 
